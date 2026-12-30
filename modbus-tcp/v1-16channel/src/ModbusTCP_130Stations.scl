@@ -1,0 +1,157 @@
+// ============================================================
+// S7-1500 Modbus TCP 轮询 130从站 V1 16通道
+// 导入: TIA Portal > 外部源文件 > 添加新外部文件 > 从源生成块
+// 注意: 未经实机编译验证, MB_CLIENT版本/连接资源需按CPU核对
+// ============================================================
+
+TYPE "UDT_MbStation"
+VERSION : 0.1
+   STRUCT
+      Enable : Bool := TRUE;
+      IP_Octet1 : USInt := 192;
+      IP_Octet2 : USInt := 168;
+      IP_Octet3 : USInt := 1;
+      IP_Octet4 : USInt := 10;
+      Port : UInt := 502;
+      UnitId : USInt := 1;          // 网关后从站号, 直连设备通常1或255以设备手册为准
+      ReadAddr : UDInt := 40001;    // 保持寄存器起始
+      ReadLen : UInt := 10;         // WORD数 <=125
+      WriteAddr : UDInt := 40001;
+      WriteLen : UInt := 0;
+      WritePending : Bool := FALSE; // 写优先: 置TRUE后优先执行写
+      Online : Bool;
+      ErrorCount : UInt;
+      LastStatus : Word;
+      LastDoneTime : Date_And_Time;
+      Data : Array[1..125] of Word;
+      WriteData : Array[1..125] of Word;
+   END_STRUCT;
+END_TYPE
+
+FUNCTION_BLOCK "FB_MbChannel"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+VAR_INPUT
+   Enable : Bool;
+   ConnectId : UInt;              // 每通道唯一, 建议101..116
+   FirstStation : Int;            // 本通道负责的起始站号
+   LastStation : Int;             // 本通道负责的结束站号
+END_VAR
+VAR_IN_OUT
+   Stations : Array[1..160] of "UDT_MbStation";
+END_VAR
+VAR
+   mbClient : MB_CLIENT;
+   state : Int;                   // 0空闲 1读 2写 3退避
+   current : Int;
+   reqPulse : Bool;
+   retry : Int;
+   backoffTimer : TON_TIME;
+   cycleStart : Time;
+END_VAR
+VAR_OUTPUT
+   Busy : Bool;
+   CycleDone : Bool;
+   CurrentStation : Int;
+END_VAR
+BEGIN
+   #CycleDone := FALSE;
+   #CurrentStation := #current;
+   IF NOT #Enable THEN
+      #state := 0; #Busy := FALSE; RETURN;
+   END_IF;
+   #Busy := TRUE;
+   IF #current < #FirstStation OR #current > #LastStation THEN
+      #current := #FirstStation;
+   END_IF;
+
+   CASE #state OF
+      0: // IDLE: 找下一个使能站, 写优先
+         IF NOT #Stations[#current].Enable THEN
+            #current := #current + 1;
+            IF #current > #LastStation THEN #current := #FirstStation; #CycleDone := TRUE; END_IF;
+         ELSIF #Stations[#current].WritePending AND #Stations[#current].WriteLen > 0 THEN
+            #reqPulse := TRUE; #state := 2;
+         ELSE
+            #reqPulse := TRUE; #state := 1;
+         END_IF;
+
+      1, 2: // EXECUTE/WAIT: 持续调用MB_CLIENT捕获DONE/ERROR, REQ只给一周期脉冲
+         #mbClient(REQ := #reqPulse,
+                   DISCONNECT := FALSE,
+                   CONNECT_ID := #ConnectId,
+                   IP_OCTET_1 := #Stations[#current].IP_Octet1,
+                   IP_OCTET_2 := #Stations[#current].IP_Octet2,
+                   IP_OCTET_3 := #Stations[#current].IP_Octet3,
+                   IP_OCTET_4 := #Stations[#current].IP_Octet4,
+                   IP_PORT := #Stations[#current].Port,
+                   MB_MODE := SEL(G := #state = 2, IN0 := 0, IN1 := 1), // 0读保持寄存器 1写
+                   MB_DATA_ADDR := SEL(G := #state = 2, IN0 := #Stations[#current].ReadAddr, IN1 := #Stations[#current].WriteAddr),
+                   MB_DATA_LEN := SEL(G := #state = 2, IN0 := #Stations[#current].ReadLen, IN1 := #Stations[#current].WriteLen),
+                   MB_DATA_PTR := #Stations[#current].Data);
+         #reqPulse := FALSE;
+         IF #mbClient.DONE THEN
+            #Stations[#current].Online := TRUE;
+            #Stations[#current].ErrorCount := 0;
+            IF #state = 2 THEN #Stations[#current].WritePending := FALSE; END_IF;
+            #retry := 0; #state := 0;
+            #current := #current + 1;
+            IF #current > #LastStation THEN #current := #FirstStation; #CycleDone := TRUE; END_IF;
+         ELSIF #mbClient.ERROR THEN
+            #Stations[#current].LastStatus := #mbClient.STATUS;
+            #Stations[#current].ErrorCount := #Stations[#current].ErrorCount + 1;
+            #retry := #retry + 1;
+            IF #retry >= 3 THEN
+               #Stations[#current].Online := FALSE;
+               #retry := 0; #state := 3; // 退避后跳过, 不堵整条通道
+            ELSE
+               #reqPulse := TRUE; // 重试
+            END_IF;
+         END_IF;
+
+      3: // BACKOFF 10s后跳下一站, 离线站下轮再探测
+         #backoffTimer(IN := TRUE, PT := T#10s);
+         IF #backoffTimer.Q THEN
+            #backoffTimer(IN := FALSE, PT := T#10s);
+            #state := 0;
+            #current := #current + 1;
+            IF #current > #LastStation THEN #current := #FirstStation; #CycleDone := TRUE; END_IF;
+         END_IF;
+   END_CASE;
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK "FB_MbScheduler"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+VAR_INPUT
+   Enable : Bool;
+   StationCount : Int := 130;     // 实际站数, 容量160
+   ChannelCount : Int := 16;      // 固定连接池, 不是130个常连接
+END_VAR
+VAR_IN_OUT
+   Stations : Array[1..160] of "UDT_MbStation";
+END_VAR
+VAR
+   channels : Array[1..16] of "FB_MbChannel";
+   i : Int;
+   perChannel : Int;
+   firstSt : Int;
+   lastSt : Int;
+END_VAR
+BEGIN
+   // 130站/16通道 = 每通道8~9站并行, 通道内串行
+   #perChannel := (#StationCount + #ChannelCount - 1) / #ChannelCount;
+   FOR #i := 1 TO 16 DO
+      #firstSt := (#i - 1) * #perChannel + 1;
+      #lastSt := MIN(IN1 := #i * #perChannel, IN2 := #StationCount);
+      #channels[#i](Enable := #Enable AND (#firstSt <= #StationCount),
+                    ConnectId := INT_TO_UINT(100 + #i),
+                    FirstStation := #firstSt,
+                    LastStation := #lastSt,
+                    Stations := #Stations);
+   END_FOR;
+END_FUNCTION_BLOCK
+
+// OB1调用示例(放进OB1):
+//   "DB_MbScheduler"(Enable := TRUE, StationCount := 130, ChannelCount := 16,
+//                    Stations := "DB_MbStations".Stations);
