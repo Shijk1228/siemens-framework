@@ -31,7 +31,8 @@ VAR
    buf : Array[1..125] of Word;
    state : Int; lastState : Int; req : Bool; disc : Bool; isWrite : Bool;
    curIP : Array[1..4] of USInt; curPort : UInt;
-   jobSeq : UDInt; curUnitId : Byte; wd : TON_TIME; jobOk : Bool;
+   jobSeq : UDInt; curUnitId : Byte; wd : TON_TIME;
+   jobAddr : UDInt; jobLen : UInt;
 END_VAR
 VAR_OUTPUT Idle : Bool := TRUE; JobDone : Bool; JobOk : Bool; END_VAR
 BEGIN
@@ -44,6 +45,8 @@ BEGIN
          IF #Start THEN
             #Idle := FALSE; #isWrite := #StartWrite;
             #jobSeq := #Station.WriteSeq;
+            IF #StartWrite THEN #jobAddr := #Station.WriteAddr; #jobLen := #Station.WriteLen;
+            ELSE #jobAddr := #Station.ReadAddr; #jobLen := #Station.ReadLen; END_IF;
             #curUnitId := USINT_TO_BYTE(#Station.UnitId);
             IF #isWrite THEN #buf := #Station.WriteData; END_IF;
             IF #curIP[1] <> #Station.IP[1] OR #curIP[2] <> #Station.IP[2] OR
@@ -103,8 +106,8 @@ BEGIN
    #mbClient.MB_Unit_ID := #curUnitId;
    #mbClient(REQ := #req, DISCONNECT := #disc,
              MB_MODE := SEL(G := #isWrite, IN0 := USINT#0, IN1 := USINT#1),
-             MB_DATA_ADDR := SEL(G := #isWrite, IN0 := #Station.ReadAddr, IN1 := #Station.WriteAddr),
-             MB_DATA_LEN := SEL(G := #isWrite, IN0 := #Station.ReadLen, IN1 := #Station.WriteLen),
+             MB_DATA_ADDR := #jobAddr,
+             MB_DATA_LEN := #jobLen,
              MB_DATA_PTR := #buf, CONNECT := #conn);
 END_FUNCTION_BLOCK
 
@@ -140,7 +143,7 @@ BEGIN
          FOR #k := 1 TO #StationCount DO // RR游标扫描, 写优先但不饿死后排站
             #sIdx := ((#rr + #k - 1) MOD #StationCount) + 1;
             IF #found = 0 AND #Stations[#sIdx].Enable AND NOT #Stations[#sIdx].InFlight
-               AND (#Stations[#sIdx].FailCount < 3 OR (TIME_TCK() - #Stations[#sIdx].FailTick) >= T#10s)
+               AND (#Stations[#sIdx].FailCount < 3 OR (DINT_TO_UDINT(TIME_TO_DINT(TIME_TCK()) - TIME_TO_DINT(#Stations[#sIdx].FailTick)) AND 16#7FFFFFFF) >= UDINT#10000)
                AND #Stations[#sIdx].WritePending
                AND #Stations[#sIdx].WriteLen >= 1 AND #Stations[#sIdx].WriteLen <= 123
             THEN #found := #sIdx; END_IF;
@@ -149,7 +152,7 @@ BEGIN
             FOR #k := 1 TO #StationCount DO
                #sIdx := ((#rr + #k - 1) MOD #StationCount) + 1;
                IF #found = 0 AND #Stations[#sIdx].Enable AND NOT #Stations[#sIdx].InFlight
-                  AND (#Stations[#sIdx].FailCount < 3 OR (TIME_TCK() - #Stations[#sIdx].FailTick) >= T#10s)
+                  AND (#Stations[#sIdx].FailCount < 3 OR (DINT_TO_UDINT(TIME_TO_DINT(TIME_TCK()) - TIME_TO_DINT(#Stations[#sIdx].FailTick)) AND 16#7FFFFFFF) >= UDINT#10000)
                   AND #Stations[#sIdx].ReadLen >= 1 AND #Stations[#sIdx].ReadLen <= 125
                THEN #found := #sIdx; END_IF;
             END_FOR;
