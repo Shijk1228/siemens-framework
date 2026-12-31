@@ -1,0 +1,171 @@
+// S7-1500 Modbus TCP V2.2 优化版 130从站 Worker<=16
+// 修: RR游标防饥饿, REQ完成撤除, 断开看门狗, 单周期单调用, 写序号快照,
+//     退避读写都查+回绕安全差值, 看门狗3s, 超时断连清理, UnitId快照
+// 未编译验证: MB_CLIENT版本/InterfaceId/CPU连接资源按项目核对, 导入前预生成系统块
+
+TYPE "UDT_MbStationV21"
+VERSION : 0.1
+   STRUCT
+      Enable : Bool := FALSE;
+      IP : Array[1..4] of USInt := [192,168,1,10];
+      Port : UInt := 502;
+      UnitId : USInt := 255;
+      ReadAddr : UDInt := 40001; ReadLen : UInt := 10;
+      WriteAddr : UDInt := 40001; WriteLen : UInt := 0;
+      WritePending : Bool; WriteSeq : UDInt; DoneSeq : UDInt;
+      Online : Bool; Quality : Bool; FailCount : UInt; LastStatus : Word;
+      FailTick : Time; InFlight : Bool; ReadCount : UDInt;
+      Data : Array[1..125] of Word; WriteData : Array[1..125] of Word;
+   END_STRUCT;
+END_TYPE
+
+FUNCTION_BLOCK "FB_MbWorkerV21"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+VAR_INPUT
+   InterfaceId : HW_ANY; ConnectId : Word; Start : Bool; StartWrite : Bool;
+END_VAR
+VAR_IN_OUT Station : "UDT_MbStationV21"; END_VAR
+VAR
+   mbClient : MB_CLIENT; conn : TCON_IP_v4;
+   buf : Array[1..125] of Word;
+   state : Int; lastState : Int; req : Bool; disc : Bool; isWrite : Bool;
+   curIP : Array[1..4] of USInt; curPort : UInt;
+   jobSeq : UDInt; curUnitId : Byte; wd : TON_TIME;
+   jobAddr : UDInt; jobLen : UInt;
+END_VAR
+VAR_OUTPUT Idle : Bool := TRUE; JobDone : Bool; JobOk : Bool; END_VAR
+BEGIN
+   #JobDone := FALSE;
+   #wd(IN := (#state <> 0) AND (#state = #lastState), PT := T#3s);
+   #lastState := #state;
+   CASE #state OF
+      0:
+         #Idle := TRUE; #req := FALSE; #disc := FALSE;
+         IF #Start THEN
+            #Idle := FALSE; #isWrite := #StartWrite;
+            #jobSeq := #Station.WriteSeq;
+            IF #StartWrite THEN #jobAddr := #Station.WriteAddr; #jobLen := #Station.WriteLen;
+            ELSE #jobAddr := #Station.ReadAddr; #jobLen := #Station.ReadLen; END_IF;
+            #curUnitId := USINT_TO_BYTE(#Station.UnitId);
+            IF #isWrite THEN #buf := #Station.WriteData; END_IF;
+            IF #curIP[1] <> #Station.IP[1] OR #curIP[2] <> #Station.IP[2] OR
+               #curIP[3] <> #Station.IP[3] OR #curIP[4] <> #Station.IP[4] OR
+               #curPort <> #Station.Port THEN
+               #disc := TRUE; #state := 10; // 先断旧连接, 此刻不改conn
+            ELSE
+               #state := 20; #req := TRUE;
+            END_IF;
+         END_IF;
+      10: // 断开旧连接, 看门狗覆盖
+         #disc := TRUE; #req := FALSE;
+         IF #mbClient.STATUS = 16#0003 OR #mbClient.STATUS = 16#7000 OR #wd.Q THEN
+            // 断开确认后才装载新连接参数
+            #conn.InterfaceId := #InterfaceId; #conn.ID := #ConnectId;
+            #conn.ConnectionType := 16#0B; #conn.ActiveEstablished := TRUE;
+            #conn.RemoteAddress.ADDR[1] := USINT_TO_BYTE(#Station.IP[1]);
+            #conn.RemoteAddress.ADDR[2] := USINT_TO_BYTE(#Station.IP[2]);
+            #conn.RemoteAddress.ADDR[3] := USINT_TO_BYTE(#Station.IP[3]);
+            #conn.RemoteAddress.ADDR[4] := USINT_TO_BYTE(#Station.IP[4]);
+            #conn.RemotePort := #Station.Port;
+            #curIP := #Station.IP; #curPort := #Station.Port;
+            #disc := FALSE; #state := 20; #req := TRUE;
+         END_IF;
+      20:
+         #req := TRUE;
+         IF #mbClient.DONE THEN
+            #req := FALSE;
+            IF #isWrite THEN
+               #Station.DoneSeq := #jobSeq;
+               IF #Station.WriteSeq = #jobSeq THEN #Station.WritePending := FALSE; END_IF;
+            ELSE
+               #Station.Data := #buf; #Station.Quality := TRUE;
+               #Station.ReadCount := #Station.ReadCount + 1;
+            END_IF;
+            #Station.Online := TRUE; #Station.FailCount := 0;
+            #JobOk := TRUE; #JobDone := TRUE; #state := 0;
+         ELSIF #mbClient.ERROR THEN
+            #req := FALSE; #Station.LastStatus := #mbClient.STATUS;
+            #Station.FailCount := #Station.FailCount + 1; #Station.Quality := FALSE;
+            IF #Station.FailCount >= 3 THEN
+               #Station.Online := FALSE; #Station.FailTick := TIME_TCK();
+            END_IF;
+            #JobOk := FALSE; #JobDone := TRUE; #state := 0;
+         ELSIF #wd.Q THEN
+            #req := FALSE; #Station.LastStatus := 16#FF01;
+            #Station.FailCount := #Station.FailCount + 1; #Station.Quality := FALSE;
+            #Station.Online := FALSE; #Station.FailTick := TIME_TCK();
+            #curPort := 0; #state := 30; // 超时先断连清理再释放
+         END_IF;
+      30: // 恢复: 断开清理
+         #disc := TRUE; #req := FALSE;
+         IF #mbClient.STATUS = 16#0003 OR #mbClient.STATUS = 16#7000 OR #wd.Q THEN
+            #disc := FALSE; #JobOk := FALSE; #JobDone := TRUE; #state := 0;
+         END_IF;
+   END_CASE;
+   #mbClient.MB_Unit_ID := #curUnitId;
+   #mbClient(REQ := #req, DISCONNECT := #disc,
+             MB_MODE := SEL(G := #isWrite, IN0 := USINT#0, IN1 := USINT#1),
+             MB_DATA_ADDR := #jobAddr,
+             MB_DATA_LEN := #jobLen,
+             MB_DATA_PTR := #buf, CONNECT := #conn);
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK "FB_MbSchedulerV21"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+VAR_INPUT
+   Enable : Bool; StationCount : Int := 130; WorkerCount : Int := 16; InterfaceId : HW_ANY;
+END_VAR
+VAR_IN_OUT Stations : Array[1..160] of "UDT_MbStationV21"; END_VAR
+VAR
+   workers : Array[1..16] of "FB_MbWorkerV21";
+   jobStation : Array[1..16] of Int;
+   w : Int; k : Int; sIdx : Int; found : Int; rr : Int; firstScan : Bool := TRUE;
+END_VAR
+BEGIN
+   IF #firstScan THEN // 首扫清InFlight防下载/重启不一致
+      FOR #sIdx := 1 TO 160 DO #Stations[#sIdx].InFlight := FALSE; END_FOR;
+      #firstScan := FALSE;
+   END_IF;
+   IF #StationCount < 1 OR #StationCount > 160 OR #WorkerCount < 1 OR #WorkerCount > 16 THEN RETURN; END_IF;
+   FOR #w := 1 TO 16 DO
+      IF #jobStation[#w] > 0 THEN
+         // 每Worker每周期只调用一次; 完成后下一周期再派新活
+         #workers[#w](InterfaceId := #InterfaceId, ConnectId := INT_TO_WORD(100 + #w),
+                      Start := FALSE, StartWrite := FALSE,
+                      Station := #Stations[#jobStation[#w]]);
+         IF #workers[#w].JobDone THEN
+            #Stations[#jobStation[#w]].InFlight := FALSE; #jobStation[#w] := 0;
+         END_IF;
+      ELSIF #Enable AND #w <= #WorkerCount THEN
+         #found := 0;
+         FOR #k := 1 TO #StationCount DO // RR游标扫描, 写优先但不饿死后排站
+            #sIdx := ((#rr + #k - 1) MOD #StationCount) + 1;
+            IF #found = 0 AND #Stations[#sIdx].Enable AND NOT #Stations[#sIdx].InFlight
+               AND (#Stations[#sIdx].FailCount < 3 OR (DINT_TO_UDINT(TIME_TO_DINT(TIME_TCK()) - TIME_TO_DINT(#Stations[#sIdx].FailTick)) AND 16#7FFFFFFF) >= UDINT#10000)
+               AND #Stations[#sIdx].WritePending
+               AND #Stations[#sIdx].WriteLen >= 1 AND #Stations[#sIdx].WriteLen <= 123
+            THEN #found := #sIdx; END_IF;
+         END_FOR;
+         IF #found = 0 THEN
+            FOR #k := 1 TO #StationCount DO
+               #sIdx := ((#rr + #k - 1) MOD #StationCount) + 1;
+               IF #found = 0 AND #Stations[#sIdx].Enable AND NOT #Stations[#sIdx].InFlight
+                  AND (#Stations[#sIdx].FailCount < 3 OR (DINT_TO_UDINT(TIME_TO_DINT(TIME_TCK()) - TIME_TO_DINT(#Stations[#sIdx].FailTick)) AND 16#7FFFFFFF) >= UDINT#10000)
+                  AND #Stations[#sIdx].ReadLen >= 1 AND #Stations[#sIdx].ReadLen <= 125
+               THEN #found := #sIdx; END_IF;
+            END_FOR;
+         END_IF;
+         IF #found > 0 THEN
+            #rr := #found; #Stations[#found].InFlight := TRUE; #jobStation[#w] := #found;
+            #workers[#w](InterfaceId := #InterfaceId, ConnectId := INT_TO_WORD(100 + #w),
+                         Start := TRUE,
+                         StartWrite := #Stations[#found].WritePending
+                                       AND #Stations[#found].WriteLen >= 1
+                                       AND #Stations[#found].WriteLen <= 123,
+                         Station := #Stations[#found]);
+         END_IF;
+      END_IF;
+   END_FOR;
+END_FUNCTION_BLOCK
