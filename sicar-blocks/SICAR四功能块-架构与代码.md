@@ -4,7 +4,7 @@ status: draft
 ---
 # SICAR四功能块-架构与代码
 
-> CPU1511-PN + TIA V21。电机第一版不含变频，变频电机走Modbus TCP轮询写入状态。手动持续按压、松手就停。未TIA编译、未实机验证。
+> CPU1511-PN + TIA V21。电机第一版不含变频，变频走Modbus轮询。手动持续按压松手停。未TIA编译未实机。
 
 
 ## README.md
@@ -158,7 +158,7 @@ STRUCT
     IoValid : Bool;       // IO 快照有效
     SafetyPermit : Bool;  // 安全系统许可信号（非安全功能替代，急停在 F 程序/硬件）
     InterlockOk : Bool;   // 工艺联锁
-    ExternalFault : Bool;
+    ExternalFault : Bool; // 气缸块:TRUE进故障锁存2006,原因消失+Reset才清
 END_STRUCT;
 END_TYPE
 
@@ -194,8 +194,8 @@ STRUCT
     ExtendTimeout : Time := T#5s;
     RetractTimeout : Time := T#5s;
     SensorFilterTime : Time := T#50ms;
-    SwitchDelay : Time := T#100ms;
-    MonitorPosition : Bool := TRUE;
+    SwitchDelay : Time := T#100ms; // MonitorPosition=FALSE时无传感器动作完成延时,须>最慢动作时间
+    MonitorPosition : Bool := TRUE; // TRUE传感器判到位+超时;FALSE开环延时SwitchDelay视为到位
     MonitorAirPressure : Bool;
     StopPolicy : USInt;   // 0 未配置禁止投运/10 全断电/20 保持输出
 END_STRUCT;
@@ -345,17 +345,17 @@ READY(30) --伸出/缩回命令--> EXECUTING(50) --到位--> READY；超时/冲�
 - S02 配置与许可：未配置/StopPolicy=0 禁止投运。
 - S03 切换废旧命令、复位清首出。
 - S04 故障首出锁存不覆盖。
-- S05 命令接受与停止策略（单电控断电弹簧复位会动作，须评估夹伤/掉件）。
-- S06 输出与超时 TON，到位 Done。
+- S05 命令接受与停止收尾：Stop/禁止时动作中回 READY(30)、Result=40 取消、不报超时（手动松手停靠此收尾，手动工位 StopPolicy 用 10）。StopPolicy 10 全断电/20 保持夹紧；故障/禁止无条件断电。单电控断电弹簧复位会动作，须评估夹伤/掉件。
+- S06 输出与超时 TON，到位 Done。单电控伸出到位保持通电夹紧（不被弹簧推回），缩回/停止/故障/禁止才断电；双电控按 StopPolicy 到位断电或保持。MonitorPosition=FALSE 时无传感器开环：延时 SwitchDelay 视为到位，不做超时判定。
 - S07 状态汇总唯一写者。
 
 ## 报警
-2001 伸出超时 / 2002 缩回超时 / 2003 传感器冲突 / 2005 气压低。中文文本：工位+设备+现象+处理提示，如「夹紧气缸伸出超时，查气压与磁性开关」。
+2001 伸出超时 / 2002 缩回超时 / 2003 传感器冲突 / 2005 气压低 / 2006 外部故障（ExternalFault）。中文文本：工位+设备+现象+处理提示，如「夹紧气缸伸出超时，查气压与磁性开关」。
 
 ## HMI
 设备弹窗绑定 Status/Diag 整包：伸缩状态、磁开、气压、超时、手动按钮、禁止原因。
 ## 测试
-拔阀线圈、两端磁开同 1、阻挡超时、急停恢复不续跑、掉电重启安全态。
+拔阀线圈、两端磁开同 1、阻挡超时、急停恢复不续跑、掉电重启安全态、单电控到位保持夹紧、手动松手停不报超时、ExternalFault 报 2006、无传感器 SwitchDelay 完成。
 
 
 
@@ -387,6 +387,7 @@ VAR
     tonRetract : TON;
     tonFilterExt : TON;
     tonFilterRet : TON;
+    tonSwitch : TON; // 无位置传感器时动作完成延时
 END_VAR
 BEGIN
 REGION S01 传感器滤波与位置判定
@@ -394,7 +395,7 @@ REGION S01 传感器滤波与位置判定
     #tonFilterRet(IN := #In.SensorRetracted, PT := #Config.SensorFilterTime);
     #Status.Extended := #tonFilterExt.Q;
     #Status.Retracted := #tonFilterRet.Q;
-    #Diag.SensorConflict := #Status.Extended AND #Status.Retracted;
+    #Diag.SensorConflict := #Config.MonitorPosition AND #Status.Extended AND #Status.Retracted; // 无传感器不判冲突
     IF #Diag.SensorConflict THEN #Status.Position := 90;
     ELSIF #Status.Extended THEN #Status.Position := 30;
     ELSIF #Status.Retracted THEN #Status.Position := 10;
@@ -403,7 +404,8 @@ END_REGION
 REGION S02 配置与许可检查
     #Diag.ConfigInvalid := (NOT #Config.Common.Configured)
         OR (#Config.ValveType = 0) OR (#Config.StopPolicy = 0)
-        OR (#Config.ExtendTimeout <= T#0ms) OR (#Config.RetractTimeout <= T#0ms);
+        OR (#Config.MonitorPosition AND ((#Config.ExtendTimeout <= T#0ms) OR (#Config.RetractTimeout <= T#0ms)))
+        OR ((NOT #Config.MonitorPosition) AND (#Config.SwitchDelay <= T#0ms)); // 无传感器靠SwitchDelay判完成
     #Status.Common.Inhibited := #Diag.ConfigInvalid OR (NOT #In.Common.IoValid)
         OR (NOT #In.Common.SafetyPermit) OR (NOT #In.Common.InterlockOk)
         OR (NOT #Cmd.Common.Enable) OR (NOT #Cmd.Common.Permit)
@@ -422,7 +424,7 @@ REGION S03 模式切换废旧命令与复位
         #statLastResetReqId := #Cmd.Common.ResetReqId;
         // 原因消失才清首出：无冲突、无低压、配置有效
         IF (NOT #Diag.SensorConflict) AND (NOT #Diag.AirPressureLow)
-           AND (NOT #Diag.ConfigInvalid) THEN
+           AND (NOT #Diag.ConfigInvalid) AND (NOT #In.Common.ExternalFault) THEN
             #Diag.Common.ErrorCode := 0; #Diag.Common.FaultBits := 0;
             #Diag.ExtendTimeout := FALSE; #Diag.RetractTimeout := FALSE;
             #statState := 30;
@@ -437,6 +439,12 @@ REGION S04 故障锁存（首出不覆盖）
     IF #Diag.AirPressureLow AND (#Diag.Common.ErrorCode = 0) THEN
         #Diag.Common.ErrorCode := 2005; #statState := 90;
     END_IF;
+    IF #In.Common.ExternalFault AND (#Diag.Common.ErrorCode = 0) THEN
+        #Diag.Common.ErrorCode := 2006; #statState := 90; // 外部故障首出锁存
+    END_IF;
+    IF #statState = 90 THEN
+        #Out.ValveExtend := FALSE; #Out.ValveRetract := FALSE;
+    END_IF;
 END_REGION
 REGION S05 新命令接受
     IF (#Cmd.Common.ReqId <> 0) AND (#Cmd.Common.ReqId <> #statLastReqId)
@@ -447,12 +455,22 @@ REGION S05 新命令接受
         #Status.Common.Done := FALSE;
         IF #Cmd.Action = 10 THEN #statTarget := 30; #statState := 50;
         ELSIF #Cmd.Action = 20 THEN #statTarget := 10; #statState := 50;
-        ELSIF #Cmd.Action = 30 THEN #statState := 30;
+        ELSIF #Cmd.Action = 30 THEN #statState := 30; #Status.Common.Result := 40; // 停止命令=取消
+            IF #Config.StopPolicy = 10 THEN #Out.ValveExtend := FALSE; #Out.ValveRetract := FALSE; END_IF;
         ELSE #Diag.Common.RejectCode := 1; END_IF;
     END_IF;
     IF #Cmd.Common.Stop OR #Status.Common.Inhibited OR (#statState = 90) THEN
-        // 停止策略:10 全断电;20 保持(双电控);单电控断电弹簧复位会动作，须评估
-        IF (#Config.StopPolicy = 10) OR (#statState = 90) THEN
+        // 喊停/禁止收尾:动作中回READY,Busy随状态清,Extending/Retracting在S06变FALSE,
+        // 超时TON的IN随之FALSE自然复位,不报超时;Done不置,Result=40 ABORTED(取消)
+        // 手动持续按压松手停:上层松手置Stop=TRUE,靠这里收尾
+        IF (#statState = 50) AND (#statState <> 90) THEN
+            #statState := 30;
+            #Status.Common.Done := FALSE;
+            #Status.Common.Result := 40;
+        END_IF;
+        // 停止策略:10 全断电;20 保持输出(保持夹紧);故障/禁止无条件断电
+        // 单电控断电弹簧复位会动作,须评估夹伤/掉件
+        IF (#Config.StopPolicy = 10) OR (#statState = 90) OR #Status.Common.Inhibited THEN
             #Out.ValveExtend := FALSE; #Out.ValveRetract := FALSE;
         END_IF;
     END_IF;
@@ -468,9 +486,9 @@ REGION S06 动作输出与超时
             #Out.ValveExtend := FALSE;
         END_IF;
     END_IF;
-    #tonExtend(IN := #Status.Extending AND (NOT #Status.Extended),
+    #tonExtend(IN := #Config.MonitorPosition AND #Status.Extending AND (NOT #Status.Extended),
                PT := #Config.ExtendTimeout);
-    #tonRetract(IN := #Status.Retracting AND (NOT #Status.Retracted),
+    #tonRetract(IN := #Config.MonitorPosition AND #Status.Retracting AND (NOT #Status.Retracted),
                 PT := #Config.RetractTimeout);
     IF #tonExtend.Q THEN
         #Diag.ExtendTimeout := TRUE; #statState := 90;
@@ -482,15 +500,28 @@ REGION S06 动作输出与超时
         IF #Diag.Common.ErrorCode = 0 THEN #Diag.Common.ErrorCode := 2002; END_IF;
         #Out.ValveExtend := FALSE; #Out.ValveRetract := FALSE;
     END_IF;
+    // 无位置传感器(MonitorPosition=FALSE):不做超时/传感器到位判定,
+    // 输出后延时SwitchDelay视为到位(开环,SwitchDelay须按最慢动作时间留裕量)
+    #tonSwitch(IN := (#statState = 50) AND (NOT #Config.MonitorPosition),
+               PT := #Config.SwitchDelay);
     // 到位完成
     IF (#statState = 50) AND
-       (((#statTarget = 30) AND #Status.Extended)
-        OR ((#statTarget = 10) AND #Status.Retracted)) THEN
+       ((#Config.MonitorPosition AND (((#statTarget = 30) AND #Status.Extended)
+        OR ((#statTarget = 10) AND #Status.Retracted)))
+        OR ((NOT #Config.MonitorPosition) AND #tonSwitch.Q)) THEN
         #statState := 30; #Status.Common.Done := TRUE;
         #Status.Common.DoneReqId := #statLastReqId;
         #Status.Common.Result := 20;
         #Status.CycleCount := #Status.CycleCount + 1;
-        IF #Config.ValveType = 10 THEN #Out.ValveExtend := FALSE; END_IF;
+        // 单电控伸出到位保持通电夹紧,不再断电被弹簧推回;
+        // 直到缩回命令/停止(StopPolicy=10)/故障/禁止才断电
+        // 双电控/三位:StopPolicy=10到位断电靠阀芯记忆保持,=20保持输出
+        IF (#Config.ValveType <> 10) AND (#Config.StopPolicy = 10) THEN
+            #Out.ValveExtend := FALSE; #Out.ValveRetract := FALSE;
+        END_IF;
+        IF (#Config.ValveType = 10) AND (#statTarget = 10) THEN
+            #Out.ValveExtend := FALSE; // 单电控缩回靠弹簧
+        END_IF;
     END_IF;
 END_REGION
 REGION S07 状态汇总（本块唯一写者）
