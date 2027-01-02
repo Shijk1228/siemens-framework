@@ -1,0 +1,144 @@
+// FB_Cylinder 气缸功能块（自研，未 TIA 编译/未实机）
+// 单/双电控一个块 ValveType 区分；超时/传感器冲突/互锁进 FAULT 首出锁存
+FUNCTION_BLOCK "FB_Cylinder"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+VAR_INPUT
+    Cmd : "UDT_CylinderCmd";
+    Config : "UDT_CylinderConfig";
+    In : "UDT_CylinderIn";
+END_VAR
+VAR_OUTPUT
+    Status : "UDT_CylinderStatus";
+    Diag : "UDT_CylinderDiag";
+    Out : "UDT_CylinderOut";
+END_VAR
+VAR
+    statState : USInt;
+    statLastReqId : UDInt;
+    statLastResetReqId : UDInt;
+    statEpoch : UDInt;
+    statTarget : USInt;
+    tonExtend : TON;
+    tonRetract : TON;
+    tonFilterExt : TON;
+    tonFilterRet : TON;
+END_VAR
+BEGIN
+REGION S01 传感器滤波与位置判定
+    #tonFilterExt(IN := #In.SensorExtended, PT := #Config.SensorFilterTime);
+    #tonFilterRet(IN := #In.SensorRetracted, PT := #Config.SensorFilterTime);
+    #Status.Extended := #tonFilterExt.Q;
+    #Status.Retracted := #tonFilterRet.Q;
+    #Diag.SensorConflict := #Status.Extended AND #Status.Retracted;
+    IF #Diag.SensorConflict THEN #Status.Position := 90;
+    ELSIF #Status.Extended THEN #Status.Position := 30;
+    ELSIF #Status.Retracted THEN #Status.Position := 10;
+    ELSE #Status.Position := 20; END_IF;
+END_REGION
+REGION S02 配置与许可检查
+    #Diag.ConfigInvalid := (NOT #Config.Common.Configured)
+        OR (#Config.ValveType = 0) OR (#Config.StopPolicy = 0)
+        OR (#Config.ExtendTimeout <= T#0ms) OR (#Config.RetractTimeout <= T#0ms);
+    #Status.Common.Inhibited := #Diag.ConfigInvalid OR (NOT #In.Common.IoValid)
+        OR (NOT #In.Common.SafetyPermit) OR (NOT #In.Common.InterlockOk)
+        OR (NOT #Cmd.Common.Enable) OR (NOT #Cmd.Common.Permit)
+        OR (#Cmd.Common.Mode = 0);
+    #Diag.AirPressureLow := #Config.MonitorAirPressure AND (NOT #In.AirPressureOk);
+END_REGION
+REGION S03 模式切换废旧命令与复位
+    IF #Cmd.Common.ControlEpoch <> #statEpoch THEN
+        #statEpoch := #Cmd.Common.ControlEpoch;
+        #statLastReqId := #Cmd.Common.ReqId; // 旧命令不继承
+        IF #statState <> 90 THEN #statState := 30; END_IF;
+        #Out.ValveExtend := FALSE; #Out.ValveRetract := FALSE;
+    END_IF;
+    IF (#Cmd.Common.ResetReqId <> 0)
+       AND (#Cmd.Common.ResetReqId <> #statLastResetReqId) THEN
+        #statLastResetReqId := #Cmd.Common.ResetReqId;
+        // 原因消失才清首出：无冲突、无低压、配置有效
+        IF (NOT #Diag.SensorConflict) AND (NOT #Diag.AirPressureLow)
+           AND (NOT #Diag.ConfigInvalid) THEN
+            #Diag.Common.ErrorCode := 0; #Diag.Common.FaultBits := 0;
+            #Diag.ExtendTimeout := FALSE; #Diag.RetractTimeout := FALSE;
+            #statState := 30;
+            #Status.Common.AckResetReqId := #Cmd.Common.ResetReqId;
+        END_IF;
+    END_IF;
+END_REGION
+REGION S04 故障锁存（首出不覆盖）
+    IF #Diag.SensorConflict AND (#Diag.Common.ErrorCode = 0) THEN
+        #Diag.Common.ErrorCode := 2003; #statState := 90;
+    END_IF;
+    IF #Diag.AirPressureLow AND (#Diag.Common.ErrorCode = 0) THEN
+        #Diag.Common.ErrorCode := 2005; #statState := 90;
+    END_IF;
+END_REGION
+REGION S05 新命令接受
+    IF (#Cmd.Common.ReqId <> 0) AND (#Cmd.Common.ReqId <> #statLastReqId)
+       AND (#statState <> 90) AND (NOT #Status.Common.Inhibited)
+       AND (NOT #Cmd.Common.Stop) THEN
+        #statLastReqId := #Cmd.Common.ReqId;
+        #Status.Common.AckReqId := #Cmd.Common.ReqId;
+        #Status.Common.Done := FALSE;
+        IF #Cmd.Action = 10 THEN #statTarget := 30; #statState := 50;
+        ELSIF #Cmd.Action = 20 THEN #statTarget := 10; #statState := 50;
+        ELSIF #Cmd.Action = 30 THEN #statState := 30;
+        ELSE #Diag.Common.RejectCode := 1; END_IF;
+    END_IF;
+    IF #Cmd.Common.Stop OR #Status.Common.Inhibited OR (#statState = 90) THEN
+        // 停止策略:10 全断电;20 保持(双电控);单电控断电弹簧复位会动作，须评估
+        IF (#Config.StopPolicy = 10) OR (#statState = 90) THEN
+            #Out.ValveExtend := FALSE; #Out.ValveRetract := FALSE;
+        END_IF;
+    END_IF;
+END_REGION
+REGION S06 动作输出与超时
+    #Status.Extending := (#statState = 50) AND (#statTarget = 30);
+    #Status.Retracting := (#statState = 50) AND (#statTarget = 10);
+    IF #statState = 50 THEN
+        IF #statTarget = 30 THEN
+            #Out.ValveExtend := TRUE; #Out.ValveRetract := FALSE;
+        ELSE
+            #Out.ValveRetract := (#Config.ValveType <> 10);
+            #Out.ValveExtend := FALSE;
+        END_IF;
+    END_IF;
+    #tonExtend(IN := #Status.Extending AND (NOT #Status.Extended),
+               PT := #Config.ExtendTimeout);
+    #tonRetract(IN := #Status.Retracting AND (NOT #Status.Retracted),
+                PT := #Config.RetractTimeout);
+    IF #tonExtend.Q THEN
+        #Diag.ExtendTimeout := TRUE; #statState := 90;
+        IF #Diag.Common.ErrorCode = 0 THEN #Diag.Common.ErrorCode := 2001; END_IF;
+        #Out.ValveExtend := FALSE; #Out.ValveRetract := FALSE;
+    END_IF;
+    IF #tonRetract.Q THEN
+        #Diag.RetractTimeout := TRUE; #statState := 90;
+        IF #Diag.Common.ErrorCode = 0 THEN #Diag.Common.ErrorCode := 2002; END_IF;
+        #Out.ValveExtend := FALSE; #Out.ValveRetract := FALSE;
+    END_IF;
+    // 到位完成
+    IF (#statState = 50) AND
+       (((#statTarget = 30) AND #Status.Extended)
+        OR ((#statTarget = 10) AND #Status.Retracted)) THEN
+        #statState := 30; #Status.Common.Done := TRUE;
+        #Status.Common.DoneReqId := #statLastReqId;
+        #Status.Common.Result := 20;
+        #Status.CycleCount := #Status.CycleCount + 1;
+        IF #Config.ValveType = 10 THEN #Out.ValveExtend := FALSE; END_IF;
+    END_IF;
+END_REGION
+REGION S07 状态汇总（本块唯一写者）
+    #Status.Common.State := #statState;
+    #Status.Common.Fault := (#statState = 90);
+    #Status.Common.Busy := (#statState = 50);
+    #Status.Common.Ready := (#statState = 30) AND (NOT #Status.Common.Inhibited);
+    #Status.Common.ActualMode := #Cmd.Common.Mode;
+    #Status.Common.ActualOwner := #Cmd.Common.Owner;
+    #Status.Common.AckControlEpoch := #statEpoch;
+    #Status.TargetPosition := #statTarget;
+    #Diag.Common.Valid := TRUE;
+    #Diag.Common.LastErrorCode := #Diag.Common.ErrorCode;
+END_REGION
+END_FUNCTION_BLOCK

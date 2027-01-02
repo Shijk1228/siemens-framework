@@ -1,0 +1,33 @@
+# FB_Cylinder 气缸功能块
+
+> 自研建议命名，未 TIA 编译、未实机验证。CPU 1511-PN + TIA V21。
+
+## 引脚表
+| 名称 | 方向 | 类型 | 说明 |
+|---|---|---|---|
+| Cmd | Input | UDT_CylinderCmd | Action 0无/10伸出/20缩回/30停止，含 Common 握手 |
+| Config | Input | UDT_CylinderConfig | ValveType 10单电控/20双电控/30三位中封，超时，StopPolicy |
+| In | Input | UDT_CylinderIn | 两端磁开、气压、SafetyPermit、联锁 |
+| Status | Output | UDT_CylinderStatus | 位置/动作中/Done/周期计数 |
+| Diag | Output | UDT_CylinderDiag | 超时/冲突/低压/首出码 |
+| Out | Output | UDT_CylinderOut | ValveExtend/ValveRetract 不得同 TRUE |
+
+## 状态机
+READY(30) --伸出/缩回命令--> EXECUTING(50) --到位--> READY；超时/冲突/低压 --> FAULT(90) --Reset且原因消失--> READY。模式切换废旧命令。
+
+## 代码讲解（REGION）
+- S01 传感器滤波与位置判定：两端同 TRUE=矛盾(90)。
+- S02 配置与许可：未配置/StopPolicy=0 禁止投运。
+- S03 切换废旧命令、复位清首出。
+- S04 故障首出锁存不覆盖。
+- S05 命令接受与停止策略（单电控断电弹簧复位会动作，须评估夹伤/掉件）。
+- S06 输出与超时 TON，到位 Done。
+- S07 状态汇总唯一写者。
+
+## 报警
+2001 伸出超时 / 2002 缩回超时 / 2003 传感器冲突 / 2005 气压低。中文文本：工位+设备+现象+处理提示，如「夹紧气缸伸出超时，查气压与磁性开关」。
+
+## HMI
+设备弹窗绑定 Status/Diag 整包：伸缩状态、磁开、气压、超时、手动按钮、禁止原因。
+## 测试
+拔阀线圈、两端磁开同 1、阻挡超时、急停恢复不续跑、掉电重启安全态。
