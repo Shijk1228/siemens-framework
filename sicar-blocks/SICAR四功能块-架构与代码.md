@@ -4,7 +4,7 @@ status: draft
 ---
 # SICAR四功能块-架构与代码
 
-> CPU1511-PN + TIA V21。电机第一版不含变频，变频电机走Modbus TCP轮询写入状态。未TIA编译、未实机验证。
+> CPU1511-PN + TIA V21。电机第一版不含变频，变频电机走Modbus TCP轮询写入状态。手动持续按压、松手就停。未TIA编译、未实机验证。
 
 
 ## README.md
@@ -74,6 +74,10 @@ TIA V21 外部源导入顺序：common/UDT_Common.scl → 各 FB。
 编译后记录 1511 工作存储/扫描周期（Program Info），含 Modbus 130 站轮询。
 验收见 docs/验收清单.md。触摸屏变量上限按具体型号核定
 （Unified Comfort V20 项目变量 8000，Basic 1000，8000 非通用值）。
+
+## 已拍板决策（2027-01-01）
+- 电机第一版不含变频；变频电机走 Modbus TCP 轮询写入状态。
+- 手动方式：持续按压、松手就停（电平命令，松手/切画面/断连清零）。
 
 
 
