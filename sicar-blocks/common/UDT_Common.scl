@@ -72,7 +72,7 @@ STRUCT
     IoValid : Bool;       // IO 快照有效
     SafetyPermit : Bool;  // 安全系统许可信号（非安全功能替代，急停在 F 程序/硬件）
     InterlockOk : Bool;   // 工艺联锁
-    ExternalFault : Bool;
+    ExternalFault : Bool; // 气缸块:TRUE进故障锁存2006,原因消失+Reset才清
 END_STRUCT;
 END_TYPE
 
@@ -108,8 +108,8 @@ STRUCT
     ExtendTimeout : Time := T#5s;
     RetractTimeout : Time := T#5s;
     SensorFilterTime : Time := T#50ms;
-    SwitchDelay : Time := T#100ms;
-    MonitorPosition : Bool := TRUE;
+    SwitchDelay : Time := T#100ms; // MonitorPosition=FALSE时无传感器动作完成延时,须>最慢动作时间
+    MonitorPosition : Bool := TRUE; // TRUE传感器判到位+超时;FALSE开环延时SwitchDelay视为到位
     MonitorAirPressure : Bool;
     StopPolicy : USInt;   // 0 未配置禁止投运/10 全断电/20 保持输出
 END_STRUCT;
