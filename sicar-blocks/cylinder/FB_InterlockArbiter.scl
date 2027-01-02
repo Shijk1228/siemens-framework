@@ -1,0 +1,76 @@
+// FB_InterlockArbiter 干涉区资源仲裁（简版示例，自研，未 TIA 编译/未实机）
+// 场景：两气缸 A/B + 一电机共用一个干涉区（如同一工位空间）。
+// 规则：先到先得、占用优先、退出优先（退出/缩回不申请资源）。
+// 输出 PermitMask 直接接各气缸 In.ExtendPermitMask：
+//   Bit0 = 对方气缸安全，Bit1 = 电机已停稳。
+// 电机停稳须实际反馈：MotorStopped = FeedbackValid AND NOT Running
+//   AND Stopped（变频再加 Online/ReadValid），禁止用命令回显冒充停稳。
+// 扩展：更多设备加 Owner 编号与请求位；多干涉区每区一个实例；
+//   申请须一次全申请（要进区就一次申请全部资源），防分步申请死锁。
+FUNCTION_BLOCK "FB_InterlockArbiter"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+VAR_INPUT
+    ReqA : Bool;          // A 申请进入干涉区（伸出前置 TRUE，缩回安全后 FALSE）
+    ReqB : Bool;          // B 申请进入干涉区
+    ReqMotor : Bool;      // 电机申请运转（启动前 TRUE，停稳后 FALSE）
+    SafeA : Bool;         // A 安全位（接 FB_Cylinder Status.SafeRetracted）
+    SafeB : Bool;         // B 安全位
+    MotorStopped : Bool;  // 电机实际停稳反馈，见上
+END_VAR
+VAR_OUTPUT
+    PermitMaskA : DWord;  // 接 A 缸 In.ExtendPermitMask
+    PermitMaskB : DWord;  // 接 B 缸 In.ExtendPermitMask
+    MotorPermit : Bool;   // 电机启动许可（两缸都安全才放行）
+    Owner : USInt;        // 0 无 / 1 A / 2 B / 3 电机，HMI 显示谁占着
+    ConfigValid : Bool;   // 接气缸 In.InterlockConfigValid
+END_VAR
+VAR
+    statOwner : USInt;
+END_VAR
+BEGIN
+REGION S01 释放资源（退出优先，释放不看申请顺序）
+    // 占用者撤申请且回到安全位/停稳，才释放；没回安全位不释放防抢占
+    IF (#statOwner = 1) AND (NOT #ReqA) AND #SafeA THEN #statOwner := 0; END_IF;
+    IF (#statOwner = 2) AND (NOT #ReqB) AND #SafeB THEN #statOwner := 0; END_IF;
+    IF (#statOwner = 3) AND (NOT #ReqMotor) AND #MotorStopped THEN #statOwner := 0; END_IF;
+END_REGION
+REGION S02 先到先得申请（区空闲且其余设备安全才授予）
+    IF #statOwner = 0 THEN
+        IF #ReqA AND #SafeB AND #MotorStopped THEN
+            #statOwner := 1;
+        ELSIF #ReqB AND #SafeA AND #MotorStopped THEN
+            #statOwner := 2;
+        ELSIF #ReqMotor AND #SafeA AND #SafeB THEN
+            #statOwner := 3;
+        END_IF;
+    END_IF;
+    // 同周期同时申请按 A>B>电机固定优先级，结果确定不抖动；
+    // 工艺上谁优先按节拍改这里，改完注释写明。
+END_REGION
+REGION S03 生成 PermitMask（占用优先：占用者全放行，其余被挡）
+    #PermitMaskA := 16#00000000;
+    #PermitMaskB := 16#00000000;
+    // A 的 Bit0：B 安全且 B 没占区；Bit1：电机停稳且电机没占区
+    IF #SafeB AND (#statOwner <> 2) THEN
+        #PermitMaskA := #PermitMaskA OR 16#00000001;
+    END_IF;
+    IF #MotorStopped AND (#statOwner <> 3) THEN
+        #PermitMaskA := #PermitMaskA OR 16#00000002;
+    END_IF;
+    // B 同理
+    IF #SafeA AND (#statOwner <> 1) THEN
+        #PermitMaskB := #PermitMaskB OR 16#00000001;
+    END_IF;
+    IF #MotorStopped AND (#statOwner <> 3) THEN
+        #PermitMaskB := #PermitMaskB OR 16#00000002;
+    END_IF;
+    // 占用者本人不被自己挡：A 占区时 A 全放行（动作中许可不丢失）
+    IF #statOwner = 1 THEN #PermitMaskA := 16#00000003; END_IF;
+    IF #statOwner = 2 THEN #PermitMaskB := 16#00000003; END_IF;
+    // 电机：两缸都安全且电机已拿到资源才许启动
+    #MotorPermit := (#statOwner = 3) AND #SafeA AND #SafeB;
+    #Owner := #statOwner;
+    #ConfigValid := TRUE; // 本块在运行即接线有效；不用仲裁时由 TecUnit 置位
+END_REGION
+END_FUNCTION_BLOCK

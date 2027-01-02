@@ -2,7 +2,7 @@
 // 单/双电控一个块 ValveType 区分；超时/传感器冲突/互锁进 FAULT 首出锁存
 FUNCTION_BLOCK "FB_Cylinder"
 { S7_Optimized_Access := 'TRUE' }
-VERSION : 0.1
+VERSION : 0.2
 VAR_INPUT
     Cmd : "UDT_CylinderCmd";
     Config : "UDT_CylinderConfig";
@@ -24,6 +24,9 @@ VAR
     tonFilterExt : TON;
     tonFilterRet : TON;
     tonSwitch : TON; // 无位置传感器时动作完成延时
+    tonInterlockExt : TON; // 伸出许可接通延时（丢失立即）
+    tonInterlockRet : TON; // 缩回许可接通延时（丢失立即）
+    statInterlockTrip : Bool;
 END_VAR
 BEGIN
 REGION S01 传感器滤波与位置判定
@@ -47,6 +50,22 @@ REGION S02 配置与许可检查
         OR (NOT #Cmd.Common.Enable) OR (NOT #Cmd.Common.Permit)
         OR (#Cmd.Common.Mode = 0);
     #Diag.AirPressureLow := #Config.MonitorAirPressure AND (NOT #In.AirPressureOk);
+    // 干涉联锁：Blocked=启用的干涉源 AND 未放行的源。方向分开不用总许可，
+    // 只禁进入冲突区方向、退出方向不禁防死锁（缩回是否退出须机械确认）。
+    // 手动同联锁不旁路。阻断期动作未启动，超时自然不计。
+    #Diag.ExtendBlockedMask := #Config.ExtendInterlockMask AND (NOT #In.ExtendPermitMask);
+    #Diag.RetractBlockedMask := #Config.RetractInterlockMask AND (NOT #In.RetractPermitMask);
+    // 许可经OnDelay接通防抖，丢失立即（TON的IN变FALSE输出立刻FALSE）
+    #tonInterlockExt(IN := (#Diag.ExtendBlockedMask = 16#00000000), PT := #Config.InterlockOnDelay);
+    #tonInterlockRet(IN := (#Diag.RetractBlockedMask = 16#00000000), PT := #Config.InterlockOnDelay);
+    #Status.ExtendInterlockOk := (#Config.ExtendInterlockMask = 16#00000000) OR #tonInterlockExt.Q;
+    #Status.RetractInterlockOk := (#Config.RetractInterlockMask = 16#00000000) OR #tonInterlockRet.Q;
+    // 配了干涉源却没确认接线有效=配置无效，防漏接PermitMask假放行/假阻挡
+    IF ((#Config.ExtendInterlockMask <> 16#00000000) OR (#Config.RetractInterlockMask <> 16#00000000))
+       AND (NOT #In.InterlockConfigValid) THEN
+        #Status.ExtendInterlockOk := FALSE;
+        #Status.RetractInterlockOk := FALSE;
+    END_IF;
 END_REGION
 REGION S03 模式切换废旧命令与复位
     IF #Cmd.Common.ControlEpoch <> #statEpoch THEN
@@ -59,10 +78,17 @@ REGION S03 模式切换废旧命令与复位
        AND (#Cmd.Common.ResetReqId <> #statLastResetReqId) THEN
         #statLastResetReqId := #Cmd.Common.ResetReqId;
         // 原因消失才清首出：无冲突、无低压、配置有效
+        // 联锁跳闸复位还须阻挡源消失；Reset只清故障不启动（Reset≠Start），须重新发命令
         IF (NOT #Diag.SensorConflict) AND (NOT #Diag.AirPressureLow)
-           AND (NOT #Diag.ConfigInvalid) AND (NOT #In.Common.ExternalFault) THEN
+           AND (NOT #Diag.ConfigInvalid) AND (NOT #In.Common.ExternalFault)
+           AND (#Diag.ExtendBlockedMask = 16#00000000)
+           AND (#Diag.RetractBlockedMask = 16#00000000)
+           AND (#In.InterlockConfigValid OR ((#Config.ExtendInterlockMask = 16#00000000)
+                AND (#Config.RetractInterlockMask = 16#00000000))) THEN
             #Diag.Common.ErrorCode := 0; #Diag.Common.FaultBits := 0;
             #Diag.ExtendTimeout := FALSE; #Diag.RetractTimeout := FALSE;
+            #statInterlockTrip := FALSE;
+            #Diag.TripSourceMask := 16#00000000; #Diag.TripDirection := 0;
             #statState := 30;
             #Status.Common.AckResetReqId := #Cmd.Common.ResetReqId;
         END_IF;
@@ -78,7 +104,29 @@ REGION S04 故障锁存（首出不覆盖）
     IF #In.Common.ExternalFault AND (#Diag.Common.ErrorCode = 0) THEN
         #Diag.Common.ErrorCode := 2006; #statState := 90; // 外部故障首出锁存
     END_IF;
-    IF #statState = 90 THEN
+    IF (((#Config.ExtendInterlockMask <> 16#00000000) OR (#Config.RetractInterlockMask <> 16#00000000))
+        AND (NOT #In.InterlockConfigValid)) AND (#Diag.Common.ErrorCode = 0) THEN
+        #Diag.Common.ErrorCode := 2009; #statState := 90; // 干涉联锁配置无效
+    END_IF;
+    // 动作中许可丢失：锁存跳闸不自动恢复，停输出按StopPolicy
+    // （StopPolicy=20保持输出，单电控不擅自掉电弹簧回弹；=10全断电）
+    IF (#statState = 50) AND (#statTarget = 30) AND (NOT #Status.ExtendInterlockOk)
+       AND (#Config.ExtendInterlockMask <> 16#00000000) THEN
+        #statInterlockTrip := TRUE;
+        #Diag.TripSourceMask := #Diag.ExtendBlockedMask; #Diag.TripDirection := 10;
+        IF #Diag.Common.ErrorCode = 0 THEN #Diag.Common.ErrorCode := 2007; END_IF;
+        #statState := 90;
+        IF #Config.StopPolicy = 10 THEN #Out.ValveExtend := FALSE; #Out.ValveRetract := FALSE; END_IF;
+    END_IF;
+    IF (#statState = 50) AND (#statTarget = 10) AND (NOT #Status.RetractInterlockOk)
+       AND (#Config.RetractInterlockMask <> 16#00000000) THEN
+        #statInterlockTrip := TRUE;
+        #Diag.TripSourceMask := #Diag.RetractBlockedMask; #Diag.TripDirection := 20;
+        IF #Diag.Common.ErrorCode = 0 THEN #Diag.Common.ErrorCode := 2008; END_IF;
+        #statState := 90;
+        IF #Config.StopPolicy = 10 THEN #Out.ValveExtend := FALSE; #Out.ValveRetract := FALSE; END_IF;
+    END_IF;
+    IF (#statState = 90) AND ((NOT #statInterlockTrip) OR (#Config.StopPolicy = 10)) THEN
         #Out.ValveExtend := FALSE; #Out.ValveRetract := FALSE;
     END_IF;
 END_REGION
@@ -87,11 +135,21 @@ REGION S05 新命令接受
        AND (#statState <> 90) AND (NOT #Status.Common.Inhibited)
        AND (NOT #Cmd.Common.Stop) THEN
         #statLastReqId := #Cmd.Common.ReqId;
-        #Status.Common.AckReqId := #Cmd.Common.ReqId;
         #Status.Common.Done := FALSE;
-        IF #Cmd.Action = 10 THEN #statTarget := 30; #statState := 50;
-        ELSIF #Cmd.Action = 20 THEN #statTarget := 10; #statState := 50;
-        ELSIF #Cmd.Action = 30 THEN #statState := 30; #Status.Common.Result := 40; // 停止命令=取消
+        // 启动前干涉阻挡：RejectCode=4拒绝不锁存故障，HMI看BlockedMask点名阻挡源
+        IF (#Cmd.Action = 10) AND (NOT #Status.ExtendInterlockOk) THEN
+            #Diag.Common.RejectCode := 4; #Status.Common.Result := 30;
+        ELSIF (#Cmd.Action = 20) AND (NOT #Status.RetractInterlockOk) THEN
+            #Diag.Common.RejectCode := 4; #Status.Common.Result := 30;
+        ELSIF #Cmd.Action = 10 THEN
+            #Status.Common.AckReqId := #Cmd.Common.ReqId;
+            #statTarget := 30; #statState := 50;
+        ELSIF #Cmd.Action = 20 THEN
+            #Status.Common.AckReqId := #Cmd.Common.ReqId;
+            #statTarget := 10; #statState := 50;
+        ELSIF #Cmd.Action = 30 THEN
+            #Status.Common.AckReqId := #Cmd.Common.ReqId;
+            #statState := 30; #Status.Common.Result := 40; // 停止命令=取消，退出方向永不禁
             IF #Config.StopPolicy = 10 THEN #Out.ValveExtend := FALSE; #Out.ValveRetract := FALSE; END_IF;
         ELSE #Diag.Common.RejectCode := 1; END_IF;
     END_IF;
@@ -106,7 +164,8 @@ REGION S05 新命令接受
         END_IF;
         // 停止策略:10 全断电;20 保持输出(保持夹紧);故障/禁止无条件断电
         // 单电控断电弹簧复位会动作,须评估夹伤/掉件
-        IF (#Config.StopPolicy = 10) OR (#statState = 90) OR #Status.Common.Inhibited THEN
+        IF (#Config.StopPolicy = 10) OR ((#statState = 90) AND (NOT #statInterlockTrip))
+           OR #Status.Common.Inhibited THEN
             #Out.ValveExtend := FALSE; #Out.ValveRetract := FALSE;
         END_IF;
     END_IF;
@@ -169,6 +228,10 @@ REGION S07 状态汇总（本块唯一写者）
     #Status.Common.ActualOwner := #Cmd.Common.Owner;
     #Status.Common.AckControlEpoch := #statEpoch;
     #Status.TargetPosition := #statTarget;
+    #Status.InterlockTrip := #statInterlockTrip;
+    // 安全缩回：缩回到位且不忙，供电机启动许可（电机侧再与自身条件相与）
+    #Status.SafeRetracted := #Status.Retracted AND (#statState <> 50)
+        AND (NOT #Status.Extending) AND (NOT #Status.Retracting);
     #Diag.Common.Valid := TRUE;
     #Diag.Common.LastErrorCode := #Diag.Common.ErrorCode;
 END_REGION
