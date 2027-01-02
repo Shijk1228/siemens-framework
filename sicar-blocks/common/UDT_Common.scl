@@ -91,6 +91,11 @@ STRUCT
     Position : USInt;     // 0 未知/10 缩回/20 中间/30 伸出/90 矛盾
     TargetPosition : USInt;
     CycleCount : UDInt;
+    // ---- 干涉联锁（末尾追加，旧字段不变）----
+    ExtendInterlockOk : Bool;  // 伸出方向干涉许可已满足（含OnDelay）
+    RetractInterlockOk : Bool; // 缩回方向干涉许可已满足
+    InterlockTrip : Bool;      // 动作中许可丢失已锁存，Reset才清
+    SafeRetracted : Bool;      // 缩回到位且不忙，供电机启动许可（须传感器到位）
 END_STRUCT;
 END_TYPE
 TYPE "UDT_CylinderDiag"
@@ -99,6 +104,11 @@ STRUCT
     ExtendTimeout : Bool; RetractTimeout : Bool;
     SensorConflict : Bool; PositionLost : Bool;
     AirPressureLow : Bool; ConfigInvalid : Bool;
+    // ---- 干涉联锁诊断 ----
+    ExtendBlockedMask : DWord;  // 正在阻挡伸出的干涉源位图，HMI点名用
+    RetractBlockedMask : DWord; // 正在阻挡缩回的干涉源位图
+    TripSourceMask : DWord;     // 动作中许可丢失时的阻挡源快照
+    TripDirection : USInt;      // 0无/10伸出中丢失/20缩回中丢失
 END_STRUCT;
 END_TYPE
 TYPE "UDT_CylinderConfig"
@@ -112,12 +122,25 @@ STRUCT
     MonitorPosition : Bool := TRUE; // TRUE传感器判到位+超时;FALSE开环延时SwitchDelay视为到位
     MonitorAirPressure : Bool;
     StopPolicy : USInt;   // 0 未配置禁止投运/10 全断电/20 保持输出
+    // ---- 干涉联锁配置（末尾追加）----
+    // 位=干涉源启用：Bit0 对方气缸 / Bit1 电机 / Bit2..31 扩展（门/机器人/治具等）
+    // Mask=0 表示该方向无干涉，旧行为兼容。方向分开：只禁进入冲突区方向，
+    // 退出方向不禁防死锁；缩回是否真是退出方向须按机械布局确认后再这样配。
+    ExtendInterlockMask : DWord;
+    RetractInterlockMask : DWord;
+    InterlockOnDelay : Time := T#50ms; // 许可接通延时防抖，丢失立即生效
 END_STRUCT;
 END_TYPE
 TYPE "UDT_CylinderIn"
 STRUCT
     Common : "UDT_DeviceIn";
     SensorExtended : Bool; SensorRetracted : Bool; AirPressureOk : Bool;
+    // ---- 干涉联锁许可（末尾追加，TecUnit/仲裁器写）----
+    // 位=该干涉源已放行：Bit0 对方气缸安全 / Bit1 电机已停稳 / 其余扩展
+    // 电机放行须实际Stopped反馈（NOT Running且反馈有效），禁止命令回显。
+    ExtendPermitMask : DWord;
+    RetractPermitMask : DWord;
+    InterlockConfigValid : Bool; // TecUnit确认联锁接线/配置有效；Mask<>0而此为FALSE报2009
 END_STRUCT;
 END_TYPE
 TYPE "UDT_CylinderOut"
