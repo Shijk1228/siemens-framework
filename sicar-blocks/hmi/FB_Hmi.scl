@@ -1,0 +1,75 @@
+// FB_Hmi 触摸屏接口块（自研，未编译/未实机）
+// 握手: 先写内容最后提交 RequestId；同 Session+Request 不重复执行
+// 未应答不覆盖；重连新会话；断连撤销手动权；Authorized 不由 HMI 自写
+FUNCTION_BLOCK "FB_Hmi"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+VAR_INPUT
+    Request : "UDT_HmiRequest"; // 面板唯一写者
+    Heartbeat : Bool;           // 面板心跳翻转
+    Authorized : Bool;          // PLC 权限层写，禁止 HMI 自写 TRUE
+    RouteDone : Bool;           // 路由层已消费转发请求
+    RouteResult : USInt;
+END_VAR
+VAR_OUTPUT
+    Response : "UDT_HmiResponse"; // 本块唯一写者
+    ForwardValid : Bool;
+    ForwardRequest : "UDT_HmiRequest";
+    Connected : Bool;
+    PlcHeartbeat : Bool;
+END_VAR
+VAR
+    statSessionId : UDInt;
+    statLastRequestId : UDInt;
+    statLastHeartbeat : Bool;
+    tonHeartbeat : TON;
+    tonPlcBeat : TON;
+    statBeat : Bool;
+END_VAR
+BEGIN
+REGION S01 心跳与连接
+    IF #Heartbeat <> #statLastHeartbeat THEN
+        #statLastHeartbeat := #Heartbeat;
+        #tonHeartbeat(IN := FALSE, PT := T#3s);
+    END_IF;
+    #tonHeartbeat(IN := TRUE, PT := T#3s);
+    #Connected := NOT #tonHeartbeat.Q;
+    #tonPlcBeat(IN := NOT #statBeat, PT := T#500ms);
+    IF #tonPlcBeat.Q THEN #statBeat := NOT #statBeat; END_IF;
+    #PlcHeartbeat := #statBeat;
+    IF NOT #Connected THEN
+        #ForwardValid := FALSE; // 断连撤销手动转发，防按钮卡住
+        #statSessionId := 0;
+    END_IF;
+END_REGION
+REGION S02 新会话与新请求（防重复执行）
+    IF #Connected AND (#Request.SessionId <> #statSessionId) THEN
+        #statSessionId := #Request.SessionId;
+        #statLastRequestId := 0; // 重连新会话，旧请求不重放
+    END_IF;
+    IF #Connected AND (#Request.RequestId <> 0)
+       AND (#Request.RequestId <> #statLastRequestId)
+       AND (NOT #ForwardValid) THEN
+        IF NOT #Authorized THEN
+            #Response.SessionId := #statSessionId;
+            #Response.AckRequestId := #Request.RequestId;
+            #Response.Result := 30; // REJECTED
+            #Response.RejectCode := 10; // 权限不足
+            #statLastRequestId := #Request.RequestId;
+        ELSE
+            #ForwardRequest := #Request;
+            #ForwardValid := TRUE;
+            #statLastRequestId := #Request.RequestId;
+        END_IF;
+    END_IF;
+END_REGION
+REGION S03 路由应答
+    IF #ForwardValid AND #RouteDone THEN
+        #Response.SessionId := #statSessionId;
+        #Response.AckRequestId := #ForwardRequest.RequestId;
+        #Response.Result := #RouteResult;
+        #Response.RejectCode := 0;
+        #ForwardValid := FALSE;
+    END_IF;
+END_REGION
+END_FUNCTION_BLOCK
