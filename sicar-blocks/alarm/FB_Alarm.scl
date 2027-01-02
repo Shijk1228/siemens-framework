@@ -1,0 +1,84 @@
+// FB_Alarm 报警功能块（自研，未编译/未实机）
+// Ack 与 Reset 分离；首出 FirstCode 锁存；触发源由 FC_AlarmSourceMap 写
+// 报警优先 ProDiag 监督挂设备 FB 接口，本块做汇总/确认/历史计数
+FUNCTION_BLOCK "FB_Alarm"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+VAR_INPUT
+    Sources : Array[1..64] of "UDT_AlarmSource";
+    AckReqId : UDInt;      // 确认全部请求号，变化=新请求
+    AckOneId : UInt;       // 单条确认报警号（配合 AckReqId）
+    ResetReqId : UDInt;    // 清除已恢复请求号
+END_VAR
+VAR_OUTPUT
+    Records : Array[1..64] of "UDT_AlarmRecord";
+    AnyAlarm : Bool; AnyFault : Bool; AnyUnacked : Bool;
+    ActiveCount : UInt; UnackedCount : UInt;
+    HighestSeverity : USInt;
+    FirstCode : UInt;      // 首出锁存
+    HornReq : Bool; LampReq : Bool;
+END_VAR
+VAR
+    statLastAckReqId : UDInt;
+    statLastResetReqId : UDInt;
+    i : Int;
+END_VAR
+BEGIN
+REGION S01 触发/恢复/首出
+    #ActiveCount := 0; #UnackedCount := 0; #HighestSeverity := 0;
+    FOR #i := 1 TO 64 DO
+        IF #Sources[#i].Id <> 0 THEN
+            IF #Sources[#i].Active AND (NOT #Records[#i].Active) THEN
+                #Records[#i].Id := #Sources[#i].Id;
+                #Records[#i].Severity := #Sources[#i].Severity;
+                #Records[#i].Active := TRUE;
+                #Records[#i].Acked := NOT #Sources[#i].RequireAck;
+                #Records[#i].OccurrenceCount :=
+                    #Records[#i].OccurrenceCount + 1;
+                IF #FirstCode = 0 THEN #FirstCode := #Sources[#i].Id; END_IF;
+            END_IF;
+            IF NOT #Sources[#i].Active THEN
+                // 条件恢复只标记可清除，确认前不自动消失（LatchUntilAck）
+                IF #Records[#i].Acked THEN #Records[#i].Active := FALSE; END_IF;
+            END_IF;
+            IF #Records[#i].Active THEN
+                #ActiveCount := #ActiveCount + 1;
+                IF NOT #Records[#i].Acked THEN
+                    #UnackedCount := #UnackedCount + 1;
+                END_IF;
+                IF #Records[#i].Severity > #HighestSeverity THEN
+                    #HighestSeverity := #Records[#i].Severity;
+                END_IF;
+            END_IF;
+        END_IF;
+    END_FOR;
+END_REGION
+REGION S02 确认（只清未确认，不清激活）
+    IF (#AckReqId <> 0) AND (#AckReqId <> #statLastAckReqId) THEN
+        #statLastAckReqId := #AckReqId;
+        FOR #i := 1 TO 64 DO
+            IF (#AckOneId = 0) OR (#Records[#i].Id = #AckOneId) THEN
+                #Records[#i].Acked := TRUE;
+            END_IF;
+        END_FOR;
+    END_IF;
+END_REGION
+REGION S03 复位（仅清已恢复，首出随之清）
+    IF (#ResetReqId <> 0) AND (#ResetReqId <> #statLastResetReqId) THEN
+        #statLastResetReqId := #ResetReqId;
+        FOR #i := 1 TO 64 DO
+            IF (NOT #Sources[#i].Active) AND #Records[#i].Acked THEN
+                #Records[#i].Active := FALSE;
+            END_IF;
+        END_FOR;
+        IF #ActiveCount = 0 THEN #FirstCode := 0; END_IF;
+    END_IF;
+END_REGION
+REGION S04 汇总输出
+    #AnyAlarm := #ActiveCount > 0;
+    #AnyFault := #HighestSeverity >= 30;
+    #AnyUnacked := #UnackedCount > 0;
+    #HornReq := #AnyUnacked AND (#HighestSeverity >= 30);
+    #LampReq := #AnyAlarm;
+END_REGION
+END_FUNCTION_BLOCK
