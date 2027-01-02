@@ -1,0 +1,161 @@
+// FB_Motor 普通电机功能块（第一版不含变频；变频走 FB_MotorVfdBridge+Modbus）
+// 正反转先停确认+死区延时；热继立即故障；Running 来自反馈
+FUNCTION_BLOCK "FB_Motor"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+VAR_INPUT
+    Cmd : "UDT_MotorCmd";
+    Config : "UDT_MotorConfig";
+    In : "UDT_MotorIn";
+END_VAR
+VAR_OUTPUT
+    Status : "UDT_MotorStatus";
+    Diag : "UDT_MotorDiag";
+    Out : "UDT_MotorOut";
+END_VAR
+VAR
+    statState : USInt; // 30 READY/40 STARTING/60 ACTIVE/70 STOPPING/90 FAULT
+    statLastReqId : UDInt;
+    statLastResetReqId : UDInt;
+    statEpoch : UDInt;
+    statTargetDir : Int;
+    tonStart : TON; tonStop : TON; tonReverse : TON; tonRunTime : TON;
+END_VAR
+BEGIN
+REGION S01 反馈与故障判定
+    #Status.Forward := #In.FeedbackForward;
+    #Status.Reverse := #In.FeedbackReverse;
+    #Status.Running := #In.FeedbackForward OR #In.FeedbackReverse;
+    #Status.Stopped := NOT #Status.Running;
+    #Diag.FeedbackConflict := #In.FeedbackForward AND #In.FeedbackReverse;
+    #Diag.Overload := #Config.MonitorOverload AND #In.OverloadTrip;
+    IF #Status.Forward THEN #Status.Direction := 1;
+    ELSIF #Status.Reverse THEN #Status.Direction := -1;
+    ELSE #Status.Direction := 0; END_IF;
+    #Diag.ConfigInvalid := (NOT #Config.Common.Configured)
+        OR (#Config.MotorType = 0)
+        OR (#Config.StartTimeout <= T#0ms);
+    #Status.Common.Inhibited := #Diag.ConfigInvalid
+        OR (NOT #In.Common.IoValid) OR (NOT #In.Common.SafetyPermit)
+        OR (NOT #In.Common.InterlockOk) OR (NOT #Cmd.Common.Enable)
+        OR (NOT #Cmd.Common.Permit) OR (#Cmd.Common.Mode = 0);
+    IF (#Diag.Overload OR #Diag.FeedbackConflict)
+       AND (#Diag.Common.ErrorCode = 0) THEN
+        IF #Diag.Overload THEN #Diag.Common.ErrorCode := 3003;
+        ELSE #Diag.Common.ErrorCode := 3004; END_IF;
+        #statState := 90;
+    END_IF;
+END_REGION
+REGION S02 切换废旧命令与复位
+    IF #Cmd.Common.ControlEpoch <> #statEpoch THEN
+        #statEpoch := #Cmd.Common.ControlEpoch;
+        #statLastReqId := #Cmd.Common.ReqId;
+        #Out.ContactorForward := FALSE; #Out.ContactorReverse := FALSE;
+        IF #statState <> 90 THEN #statState := 30; END_IF;
+    END_IF;
+    IF (#Cmd.Common.ResetReqId <> 0)
+       AND (#Cmd.Common.ResetReqId <> #statLastResetReqId) THEN
+        #statLastResetReqId := #Cmd.Common.ResetReqId;
+        IF (NOT #Diag.Overload) AND (NOT #Diag.FeedbackConflict)
+           AND #Status.Stopped THEN
+            #Diag.Common.ErrorCode := 0; #Diag.Common.FaultBits := 0;
+            #Diag.StartTimeout := FALSE; #Diag.StopTimeout := FALSE;
+            #statState := 30;
+            #Status.Common.AckResetReqId := #Cmd.Common.ResetReqId;
+        END_IF;
+    END_IF;
+END_REGION
+REGION S03 命令接受（运行中禁止直接翻转）
+    IF (#Cmd.Common.ReqId <> 0) AND (#Cmd.Common.ReqId <> #statLastReqId)
+       AND (#statState <> 90) THEN
+        #statLastReqId := #Cmd.Common.ReqId;
+        #Status.Common.AckReqId := #Cmd.Common.ReqId;
+        #Status.Common.Done := FALSE;
+        IF #Cmd.Action = 30 THEN
+            #statState := 70; #statTargetDir := 0;
+        ELSIF (#Cmd.Action = 10) OR (#Cmd.Action = 20) THEN
+            IF #Status.Common.Inhibited OR #Cmd.Common.Stop THEN
+                #Diag.Common.RejectCode := 2;
+            ELSIF (#Cmd.Action = 20) AND (#Config.MotorType <> 20) THEN
+                #Diag.Common.RejectCode := 3; // 单向电机拒绝反转
+            ELSE
+                IF #Cmd.Action = 10 THEN #statTargetDir := 1;
+                ELSE #statTargetDir := -1; END_IF;
+                #statState := 40; // STARTING，含换向等待
+            END_IF;
+        END_IF;
+    END_IF;
+    IF #Cmd.Common.Stop OR #Status.Common.Inhibited OR (#statState = 90) THEN
+        #Out.ContactorForward := FALSE; #Out.ContactorReverse := FALSE;
+        IF (#statState = 40) OR (#statState = 60) THEN #statState := 70; END_IF;
+    END_IF;
+END_REGION
+REGION S04 启动/运行/停止
+    // 换向死区: 目标方向与当前反馈相反时，先全断电等待
+    #tonReverse(IN := (#statState = 40) AND #Status.Running
+        AND (#Status.Direction <> #statTargetDir), PT := #Config.ReverseDelay);
+    IF #statState = 40 THEN
+        IF #Status.Running AND (#Status.Direction <> #statTargetDir) THEN
+            #Out.ContactorForward := FALSE; #Out.ContactorReverse := FALSE;
+            IF #tonReverse.Q THEN
+                // 已停确认的工程实现应以 Stopped 为准，此处超时后仍需 Stopped
+                IF #Status.Stopped THEN
+                    #Out.ContactorForward := (#statTargetDir = 1);
+                    #Out.ContactorReverse := (#statTargetDir = -1);
+                END_IF;
+            END_IF;
+        ELSE
+            #Out.ContactorForward := (#statTargetDir = 1);
+            #Out.ContactorReverse := (#statTargetDir = -1);
+        END_IF;
+    END_IF;
+    IF #statState = 70 THEN
+        #Out.ContactorForward := FALSE; #Out.ContactorReverse := FALSE;
+    END_IF;
+    // 软件互锁兜底
+    IF #Out.ContactorForward AND #Out.ContactorReverse THEN
+        #Out.ContactorForward := FALSE; #Out.ContactorReverse := FALSE;
+        #statState := 90;
+        IF #Diag.Common.ErrorCode = 0 THEN #Diag.Common.ErrorCode := 3006; END_IF;
+    END_IF;
+    #tonStart(IN := (#statState = 40) AND (NOT #Status.Running),
+              PT := #Config.StartTimeout);
+    #tonStop(IN := (#statState = 70) AND #Status.Running,
+             PT := #Config.StopTimeout);
+    IF #tonStart.Q THEN
+        #Diag.StartTimeout := TRUE; #statState := 90;
+        IF #Diag.Common.ErrorCode = 0 THEN #Diag.Common.ErrorCode := 3001; END_IF;
+        #Out.ContactorForward := FALSE; #Out.ContactorReverse := FALSE;
+    END_IF;
+    IF #tonStop.Q THEN
+        #Diag.StopTimeout := TRUE; #statState := 90;
+        IF #Diag.Common.ErrorCode = 0 THEN #Diag.Common.ErrorCode := 3002; END_IF;
+    END_IF;
+    IF (#statState = 40) AND #Status.Running
+       AND (#Status.Direction = #statTargetDir) THEN
+        #statState := 60; #Status.Common.Done := TRUE;
+        #Status.Common.DoneReqId := #statLastReqId;
+        #Status.StartCount := #Status.StartCount + 1;
+    END_IF;
+    IF (#statState = 70) AND #Status.Stopped THEN
+        #statState := 30; #Status.Common.Done := TRUE;
+        #Status.Common.DoneReqId := #statLastReqId;
+    END_IF;
+    #tonRunTime(IN := #Status.Running, PT := T#1s);
+    IF #tonRunTime.Q THEN
+        #Status.RunTimeSec := #Status.RunTimeSec + 1;
+        #tonRunTime(IN := FALSE, PT := T#1s);
+    END_IF;
+END_REGION
+REGION S05 状态汇总
+    #Status.Common.State := #statState;
+    #Status.Common.Fault := (#statState = 90);
+    #Status.Common.Busy := (#statState = 40) OR (#statState = 70);
+    #Status.Common.Ready := (#statState = 30) AND (NOT #Status.Common.Inhibited);
+    #Status.Common.ActualMode := #Cmd.Common.Mode;
+    #Status.Common.ActualOwner := #Cmd.Common.Owner;
+    #Status.Common.AckControlEpoch := #statEpoch;
+    #Diag.Common.Valid := TRUE;
+    #Diag.Common.LastErrorCode := #Diag.Common.ErrorCode;
+END_REGION
+END_FUNCTION_BLOCK

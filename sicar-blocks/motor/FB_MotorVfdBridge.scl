@@ -1,0 +1,108 @@
+// FB_MotorVfdBridge 变频电机 Modbus 桥接（自研，未编译/未实机）
+// 规矩: 禁止直操 MB_CLIENT/Worker；只产出 UDT_VfdMbRequest 给轮询写提交接口
+// 写成功 != 已执行；须写后新反馈(ReadAfterWriteSeq)确认才 Done
+// 离线 Running/Stopped 全 FALSE，禁止解释为已停止；重连不恢复旧启动
+// 急停靠安全系统/STO，Modbus STOP 仅普通联动
+FUNCTION_BLOCK "FB_MotorVfdBridge"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+VAR_INPUT
+    Cmd : "UDT_MotorCmd";
+    SpeedSetHz : Real;
+    StationId : UInt;          // 130 从站编号
+    ProfileId : UInt;          // 品牌寄存器映射模板，禁止硬编码地址
+    Feedback : "UDT_VfdMbFeedback"; // FC_VfdMbDispatch 唯一写者
+    SafetyPermit : Bool;
+    InterlockOk : Bool;
+END_VAR
+VAR_OUTPUT
+    Status : "UDT_MotorStatus";
+    Diag : "UDT_MotorDiag";
+    MbRequest : "UDT_VfdMbRequest"; // 本块唯一写者
+    Online : Bool;
+    FeedbackValid : Bool;
+    SpeedActualHz : Real;
+END_VAR
+VAR
+    statState : USInt;
+    statLastReqId : UDInt;
+    statWriteSeq : UDInt;
+    statPendingAction : USInt;
+    statPendingSpeed : Real;
+    tonWrite : TON;
+END_VAR
+BEGIN
+REGION S01 在线与反馈有效性
+    #Online := #Feedback.Online;
+    #FeedbackValid := #Feedback.ReadValid AND #Feedback.Online;
+    #SpeedActualHz := #Feedback.SpeedActualHz;
+    IF #FeedbackValid THEN
+        #Status.Running := #Feedback.Running;
+        #Status.Direction := #Feedback.Direction;
+        #Status.Stopped := NOT #Feedback.Running;
+        #Status.Forward := #Feedback.Running AND (#Feedback.Direction = 1);
+        #Status.Reverse := #Feedback.Running AND (#Feedback.Direction = -1);
+    ELSE
+        // 离线/反馈失效: 全部未知，禁止假装停止
+        #Status.Running := FALSE; #Status.Stopped := FALSE;
+        #Status.Forward := FALSE; #Status.Reverse := FALSE;
+        #Status.Direction := 0;
+    END_IF;
+END_REGION
+REGION S02 命令快照入队（写优先 STOP30>复位20>启动10）
+    IF (#Cmd.Common.ReqId <> 0) AND (#Cmd.Common.ReqId <> #statLastReqId)
+       AND #SafetyPermit AND #InterlockOk THEN
+        #statLastReqId := #Cmd.Common.ReqId;
+        #statPendingAction := #Cmd.Action;
+        #statPendingSpeed := #SpeedSetHz; // 快照，中途改参不影响已入队
+        #statWriteSeq := #statWriteSeq + 1;
+        #MbRequest.Valid := TRUE;
+        #MbRequest.StationId := #StationId;
+        #MbRequest.ReqId := #Cmd.Common.ReqId;
+        #MbRequest.ControlEpoch := #Cmd.Common.ControlEpoch;
+        #MbRequest.WriteSeq := #statWriteSeq;
+        #MbRequest.Action := #Cmd.Action;
+        // 注: Address/Payload 由 ProfileId 映射层填充（待寄存器表确认）
+        IF #Cmd.Action = 30 THEN #MbRequest.Priority := 30;
+        ELSE #MbRequest.Priority := 10; END_IF;
+        #Status.Common.AckReqId := #Cmd.Common.ReqId;
+        #Status.Common.Done := FALSE;
+        IF #Cmd.Action = 30 THEN #statState := 70; ELSE #statState := 40; END_IF;
+    END_IF;
+END_REGION
+REGION S03 写后读回确认才 Done
+    #tonWrite(IN := #MbRequest.Valid, PT := T#3s);
+    IF #Feedback.Accepted AND (#Feedback.AckSeq = #statWriteSeq) THEN
+        #MbRequest.Valid := FALSE; // 已入轮询队列，等待执行与反馈
+    END_IF;
+    IF #Feedback.WriteSuccess
+       AND (#Feedback.ReadAfterWriteSeq = #statWriteSeq)
+       AND #FeedbackValid THEN
+        IF ((#statPendingAction = 10) OR (#statPendingAction = 20))
+           AND #Status.Running THEN
+            #statState := 60; #Status.Common.Done := TRUE;
+            #Status.Common.DoneReqId := #statLastReqId;
+        ELSIF (#statPendingAction = 30) AND #Status.Stopped THEN
+            #statState := 30; #Status.Common.Done := TRUE;
+            #Status.Common.DoneReqId := #statLastReqId;
+        END_IF;
+    END_IF;
+    IF #tonWrite.Q OR #Feedback.ExecutionUnknown OR (NOT #Feedback.Online) THEN
+        // 超时/结果未知/离线进故障，首出锁存 8101/8102/8104
+        IF #Diag.Common.ErrorCode = 0 THEN
+            IF NOT #Feedback.Online THEN #Diag.Common.ErrorCode := 8102;
+            ELSIF #Feedback.ExecutionUnknown THEN #Diag.Common.ErrorCode := 8104;
+            ELSE #Diag.Common.ErrorCode := 8101; END_IF;
+        END_IF;
+        IF #statState <> 30 THEN #statState := 90; END_IF;
+        #MbRequest.Valid := FALSE;
+    END_IF;
+END_REGION
+REGION S04 状态汇总
+    #Status.Common.State := #statState;
+    #Status.Common.Fault := (#statState = 90);
+    #Status.Common.Busy := (#statState = 40) OR (#statState = 70);
+    #Status.Common.Ready := (#statState = 30) AND #FeedbackValid;
+    #Diag.Common.Valid := TRUE;
+END_REGION
+END_FUNCTION_BLOCK
