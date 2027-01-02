@@ -4,7 +4,7 @@ status: draft
 ---
 # SICAR四功能块-架构与代码
 
-> CPU1511-PN + TIA V21。电机第一版不含变频，变频走Modbus轮询。手动持续按压松手停。未TIA编译未实机。
+> CPU1511-PN+TIA V21。电机第一版不含变频走Modbus轮询。手动持续按压松手停。气缸干涉联锁方向分开位掩码配置。未TIA编译未实机。
 
 
 ## README.md
@@ -78,6 +78,10 @@ TIA V21 外部源导入顺序：common/UDT_Common.scl → 各 FB。
 ## 已拍板决策（2027-01-01）
 - 电机第一版不含变频；变频电机走 Modbus TCP 轮询写入状态。
 - 手动方式：持续按压、松手就停（电平命令，松手/切画面/断连清零）。
+- 气缸干涉联锁：方向分开不用总许可，只禁进入冲突区方向、退出不禁防死锁；
+  Config Mask 配干涉源（Bit0 对方气缸/Bit1 电机），In PermitMask 放行，
+  动作中许可丢失锁存 2007/2008 不自动恢复，手动不旁路；
+  两缸+电机共区用 FB_InterlockArbiter 仲裁（先到先得/占用优先/退出优先）。
 
 
 
@@ -177,6 +181,11 @@ STRUCT
     Position : USInt;     // 0 未知/10 缩回/20 中间/30 伸出/90 矛盾
     TargetPosition : USInt;
     CycleCount : UDInt;
+    // ---- 干涉联锁（末尾追加，旧字段不变）----
+    ExtendInterlockOk : Bool;  // 伸出方向干涉许可已满足（含OnDelay）
+    RetractInterlockOk : Bool; // 缩回方向干涉许可已满足
+    InterlockTrip : Bool;      // 动作中许可丢失已锁存，Reset才清
+    SafeRetracted : Bool;      // 缩回到位且不忙，供电机启动许可（须传感器到位）
 END_STRUCT;
 END_TYPE
 TYPE "UDT_CylinderDiag"
@@ -185,6 +194,11 @@ STRUCT
     ExtendTimeout : Bool; RetractTimeout : Bool;
     SensorConflict : Bool; PositionLost : Bool;
     AirPressureLow : Bool; ConfigInvalid : Bool;
+    // ---- 干涉联锁诊断 ----
+    ExtendBlockedMask : DWord;  // 正在阻挡伸出的干涉源位图，HMI点名用
+    RetractBlockedMask : DWord; // 正在阻挡缩回的干涉源位图
+    TripSourceMask : DWord;     // 动作中许可丢失时的阻挡源快照
+    TripDirection : USInt;      // 0无/10伸出中丢失/20缩回中丢失
 END_STRUCT;
 END_TYPE
 TYPE "UDT_CylinderConfig"
@@ -198,12 +212,25 @@ STRUCT
     MonitorPosition : Bool := TRUE; // TRUE传感器判到位+超时;FALSE开环延时SwitchDelay视为到位
     MonitorAirPressure : Bool;
     StopPolicy : USInt;   // 0 未配置禁止投运/10 全断电/20 保持输出
+    // ---- 干涉联锁配置（末尾追加）----
+    // 位=干涉源启用：Bit0 对方气缸 / Bit1 电机 / Bit2..31 扩展（门/机器人/治具等）
+    // Mask=0 表示该方向无干涉，旧行为兼容。方向分开：只禁进入冲突区方向，
+    // 退出方向不禁防死锁；缩回是否真是退出方向须按机械布局确认后再这样配。
+    ExtendInterlockMask : DWord;
+    RetractInterlockMask : DWord;
+    InterlockOnDelay : Time := T#50ms; // 许可接通延时防抖，丢失立即生效
 END_STRUCT;
 END_TYPE
 TYPE "UDT_CylinderIn"
 STRUCT
     Common : "UDT_DeviceIn";
     SensorExtended : Bool; SensorRetracted : Bool; AirPressureOk : Bool;
+    // ---- 干涉联锁许可（末尾追加，TecUnit/仲裁器写）----
+    // 位=该干涉源已放行：Bit0 对方气缸安全 / Bit1 电机已停稳 / 其余扩展
+    // 电机放行须实际Stopped反馈（NOT Running且反馈有效），禁止命令回显。
+    ExtendPermitMask : DWord;
+    RetractPermitMask : DWord;
+    InterlockConfigValid : Bool; // TecUnit确认联锁接线/配置有效；Mask<>0而此为FALSE报2009
 END_STRUCT;
 END_TYPE
 TYPE "UDT_CylinderOut"
@@ -350,12 +377,20 @@ READY(30) --伸出/缩回命令--> EXECUTING(50) --到位--> READY；超时/冲�
 - S07 状态汇总唯一写者。
 
 ## 报警
-2001 伸出超时 / 2002 缩回超时 / 2003 传感器冲突 / 2005 气压低 / 2006 外部故障（ExternalFault）。中文文本：工位+设备+现象+处理提示，如「夹紧气缸伸出超时，查气压与磁性开关」。
+2001 伸出超时 / 2002 缩回超时 / 2003 传感器冲突 / 2005 气压低 / 2006 外部故障 / 2007 伸出中干涉许可丢失 / 2008 缩回中干涉许可丢失 / 2009 干涉联锁配置无效。启动前干涉阻挡 RejectCode=4 不锁存故障。中文文本：工位+设备+现象+处理提示，如「夹紧气缸伸出超时，查气压与磁性开关」。
 
 ## HMI
 设备弹窗绑定 Status/Diag 整包：伸缩状态、磁开、气压、超时、手动按钮、禁止原因。
 ## 测试
-拔阀线圈、两端磁开同 1、阻挡超时、急停恢复不续跑、掉电重启安全态、单电控到位保持夹紧、手动松手停不报超时、ExternalFault 报 2006、无传感器 SwitchDelay 完成。
+拔阀线圈、两端磁开同 1、阻挡超时、急停恢复不续跑、掉电重启安全态、单电控到位保持夹紧、手动松手停不报超时、ExternalFault 报 2006、无传感器 SwitchDelay 完成、干涉阻挡 RejectCode=4、动作中抽许可报 2007/2008 且不自动恢复、Mask<>0 未确认配置报 2009、两缸抢区先到先得、电机未停稳气缸不伸、气缸未 SafeRetracted 电机不启动。
+## 干涉联锁（方向分开，不用总许可）
+只禁进入冲突区方向、退出方向不禁防死锁（缩回是否退出须机械确认）。
+- Config：`ExtendInterlockMask/RetractInterlockMask` DWORD，位=干涉源启用（Bit0 对方气缸、Bit1 电机、其余扩展），`InterlockOnDelay` 默认 50ms（接通延时、丢失立即）。Mask=0 无干涉旧行为兼容。
+- In：`ExtendPermitMask/RetractPermitMask`（位=该源已放行，TecUnit/仲裁器写；电机放行须实际 Stopped 反馈禁命令回显）、`InterlockConfigValid`（Mask<>0 而 FALSE 报 2009）。
+- Status：`ExtendInterlockOk/RetractInterlockOk/InterlockTrip/SafeRetracted`（缩回到位且不忙，供电机启动许可）。
+- Diag：`ExtendBlockedMask/RetractBlockedMask/TripSourceMask/TripDirection`，HMI 按位点名阻挡设备。
+- 逻辑：Blocked=ConfigMask AND NOT PermitMask；启动前阻挡 RejectCode=4 不锁存、阻断期不计超时；动作中许可丢失锁存 2007/2008、停输出按 StopPolicy、不自动恢复、Reset≠Start 须重新发命令。手动同联锁不旁路。
+- 两缸+电机共区用 `FB_InterlockArbiter.scl`：先到先得、占用优先、退出优先，生成 PermitMask。
 
 
 
@@ -366,7 +401,7 @@ READY(30) --伸出/缩回命令--> EXECUTING(50) --到位--> READY；超时/冲�
 // 单/双电控一个块 ValveType 区分；超时/传感器冲突/互锁进 FAULT 首出锁存
 FUNCTION_BLOCK "FB_Cylinder"
 { S7_Optimized_Access := 'TRUE' }
-VERSION : 0.1
+VERSION : 0.2
 VAR_INPUT
     Cmd : "UDT_CylinderCmd";
     Config : "UDT_CylinderConfig";
@@ -388,6 +423,9 @@ VAR
     tonFilterExt : TON;
     tonFilterRet : TON;
     tonSwitch : TON; // 无位置传感器时动作完成延时
+    tonInterlockExt : TON; // 伸出许可接通延时（丢失立即）
+    tonInterlockRet : TON; // 缩回许可接通延时（丢失立即）
+    statInterlockTrip : Bool;
 END_VAR
 BEGIN
 REGION S01 传感器滤波与位置判定
@@ -411,6 +449,22 @@ REGION S02 配置与许可检查
         OR (NOT #Cmd.Common.Enable) OR (NOT #Cmd.Common.Permit)
         OR (#Cmd.Common.Mode = 0);
     #Diag.AirPressureLow := #Config.MonitorAirPressure AND (NOT #In.AirPressureOk);
+    // 干涉联锁：Blocked=启用的干涉源 AND 未放行的源。方向分开不用总许可，
+    // 只禁进入冲突区方向、退出方向不禁防死锁（缩回是否退出须机械确认）。
+    // 手动同联锁不旁路。阻断期动作未启动，超时自然不计。
+    #Diag.ExtendBlockedMask := #Config.ExtendInterlockMask AND (NOT #In.ExtendPermitMask);
+    #Diag.RetractBlockedMask := #Config.RetractInterlockMask AND (NOT #In.RetractPermitMask);
+    // 许可经OnDelay接通防抖，丢失立即（TON的IN变FALSE输出立刻FALSE）
+    #tonInterlockExt(IN := (#Diag.ExtendBlockedMask = 16#00000000), PT := #Config.InterlockOnDelay);
+    #tonInterlockRet(IN := (#Diag.RetractBlockedMask = 16#00000000), PT := #Config.InterlockOnDelay);
+    #Status.ExtendInterlockOk := (#Config.ExtendInterlockMask = 16#00000000) OR #tonInterlockExt.Q;
+    #Status.RetractInterlockOk := (#Config.RetractInterlockMask = 16#00000000) OR #tonInterlockRet.Q;
+    // 配了干涉源却没确认接线有效=配置无效，防漏接PermitMask假放行/假阻挡
+    IF ((#Config.ExtendInterlockMask <> 16#00000000) OR (#Config.RetractInterlockMask <> 16#00000000))
+       AND (NOT #In.InterlockConfigValid) THEN
+        #Status.ExtendInterlockOk := FALSE;
+        #Status.RetractInterlockOk := FALSE;
+    END_IF;
 END_REGION
 REGION S03 模式切换废旧命令与复位
     IF #Cmd.Common.ControlEpoch <> #statEpoch THEN
@@ -423,10 +477,17 @@ REGION S03 模式切换废旧命令与复位
        AND (#Cmd.Common.ResetReqId <> #statLastResetReqId) THEN
         #statLastResetReqId := #Cmd.Common.ResetReqId;
         // 原因消失才清首出：无冲突、无低压、配置有效
+        // 联锁跳闸复位还须阻挡源消失；Reset只清故障不启动（Reset≠Start），须重新发命令
         IF (NOT #Diag.SensorConflict) AND (NOT #Diag.AirPressureLow)
-           AND (NOT #Diag.ConfigInvalid) AND (NOT #In.Common.ExternalFault) THEN
+           AND (NOT #Diag.ConfigInvalid) AND (NOT #In.Common.ExternalFault)
+           AND (#Diag.ExtendBlockedMask = 16#00000000)
+           AND (#Diag.RetractBlockedMask = 16#00000000)
+           AND (#In.InterlockConfigValid OR ((#Config.ExtendInterlockMask = 16#00000000)
+                AND (#Config.RetractInterlockMask = 16#00000000))) THEN
             #Diag.Common.ErrorCode := 0; #Diag.Common.FaultBits := 0;
             #Diag.ExtendTimeout := FALSE; #Diag.RetractTimeout := FALSE;
+            #statInterlockTrip := FALSE;
+            #Diag.TripSourceMask := 16#00000000; #Diag.TripDirection := 0;
             #statState := 30;
             #Status.Common.AckResetReqId := #Cmd.Common.ResetReqId;
         END_IF;
@@ -442,7 +503,29 @@ REGION S04 故障锁存（首出不覆盖）
     IF #In.Common.ExternalFault AND (#Diag.Common.ErrorCode = 0) THEN
         #Diag.Common.ErrorCode := 2006; #statState := 90; // 外部故障首出锁存
     END_IF;
-    IF #statState = 90 THEN
+    IF (((#Config.ExtendInterlockMask <> 16#00000000) OR (#Config.RetractInterlockMask <> 16#00000000))
+        AND (NOT #In.InterlockConfigValid)) AND (#Diag.Common.ErrorCode = 0) THEN
+        #Diag.Common.ErrorCode := 2009; #statState := 90; // 干涉联锁配置无效
+    END_IF;
+    // 动作中许可丢失：锁存跳闸不自动恢复，停输出按StopPolicy
+    // （StopPolicy=20保持输出，单电控不擅自掉电弹簧回弹；=10全断电）
+    IF (#statState = 50) AND (#statTarget = 30) AND (NOT #Status.ExtendInterlockOk)
+       AND (#Config.ExtendInterlockMask <> 16#00000000) THEN
+        #statInterlockTrip := TRUE;
+        #Diag.TripSourceMask := #Diag.ExtendBlockedMask; #Diag.TripDirection := 10;
+        IF #Diag.Common.ErrorCode = 0 THEN #Diag.Common.ErrorCode := 2007; END_IF;
+        #statState := 90;
+        IF #Config.StopPolicy = 10 THEN #Out.ValveExtend := FALSE; #Out.ValveRetract := FALSE; END_IF;
+    END_IF;
+    IF (#statState = 50) AND (#statTarget = 10) AND (NOT #Status.RetractInterlockOk)
+       AND (#Config.RetractInterlockMask <> 16#00000000) THEN
+        #statInterlockTrip := TRUE;
+        #Diag.TripSourceMask := #Diag.RetractBlockedMask; #Diag.TripDirection := 20;
+        IF #Diag.Common.ErrorCode = 0 THEN #Diag.Common.ErrorCode := 2008; END_IF;
+        #statState := 90;
+        IF #Config.StopPolicy = 10 THEN #Out.ValveExtend := FALSE; #Out.ValveRetract := FALSE; END_IF;
+    END_IF;
+    IF (#statState = 90) AND ((NOT #statInterlockTrip) OR (#Config.StopPolicy = 10)) THEN
         #Out.ValveExtend := FALSE; #Out.ValveRetract := FALSE;
     END_IF;
 END_REGION
@@ -451,11 +534,21 @@ REGION S05 新命令接受
        AND (#statState <> 90) AND (NOT #Status.Common.Inhibited)
        AND (NOT #Cmd.Common.Stop) THEN
         #statLastReqId := #Cmd.Common.ReqId;
-        #Status.Common.AckReqId := #Cmd.Common.ReqId;
         #Status.Common.Done := FALSE;
-        IF #Cmd.Action = 10 THEN #statTarget := 30; #statState := 50;
-        ELSIF #Cmd.Action = 20 THEN #statTarget := 10; #statState := 50;
-        ELSIF #Cmd.Action = 30 THEN #statState := 30; #Status.Common.Result := 40; // 停止命令=取消
+        // 启动前干涉阻挡：RejectCode=4拒绝不锁存故障，HMI看BlockedMask点名阻挡源
+        IF (#Cmd.Action = 10) AND (NOT #Status.ExtendInterlockOk) THEN
+            #Diag.Common.RejectCode := 4; #Status.Common.Result := 30;
+        ELSIF (#Cmd.Action = 20) AND (NOT #Status.RetractInterlockOk) THEN
+            #Diag.Common.RejectCode := 4; #Status.Common.Result := 30;
+        ELSIF #Cmd.Action = 10 THEN
+            #Status.Common.AckReqId := #Cmd.Common.ReqId;
+            #statTarget := 30; #statState := 50;
+        ELSIF #Cmd.Action = 20 THEN
+            #Status.Common.AckReqId := #Cmd.Common.ReqId;
+            #statTarget := 10; #statState := 50;
+        ELSIF #Cmd.Action = 30 THEN
+            #Status.Common.AckReqId := #Cmd.Common.ReqId;
+            #statState := 30; #Status.Common.Result := 40; // 停止命令=取消，退出方向永不禁
             IF #Config.StopPolicy = 10 THEN #Out.ValveExtend := FALSE; #Out.ValveRetract := FALSE; END_IF;
         ELSE #Diag.Common.RejectCode := 1; END_IF;
     END_IF;
@@ -470,7 +563,8 @@ REGION S05 新命令接受
         END_IF;
         // 停止策略:10 全断电;20 保持输出(保持夹紧);故障/禁止无条件断电
         // 单电控断电弹簧复位会动作,须评估夹伤/掉件
-        IF (#Config.StopPolicy = 10) OR (#statState = 90) OR #Status.Common.Inhibited THEN
+        IF (#Config.StopPolicy = 10) OR ((#statState = 90) AND (NOT #statInterlockTrip))
+           OR #Status.Common.Inhibited THEN
             #Out.ValveExtend := FALSE; #Out.ValveRetract := FALSE;
         END_IF;
     END_IF;
@@ -533,8 +627,95 @@ REGION S07 状态汇总（本块唯一写者）
     #Status.Common.ActualOwner := #Cmd.Common.Owner;
     #Status.Common.AckControlEpoch := #statEpoch;
     #Status.TargetPosition := #statTarget;
+    #Status.InterlockTrip := #statInterlockTrip;
+    // 安全缩回：缩回到位且不忙，供电机启动许可（电机侧再与自身条件相与）
+    #Status.SafeRetracted := #Status.Retracted AND (#statState <> 50)
+        AND (NOT #Status.Extending) AND (NOT #Status.Retracting);
     #Diag.Common.Valid := TRUE;
     #Diag.Common.LastErrorCode := #Diag.Common.ErrorCode;
+END_REGION
+END_FUNCTION_BLOCK
+
+```
+
+
+## cylinder/FB_InterlockArbiter.scl
+
+```scl
+// FB_InterlockArbiter 干涉区资源仲裁（简版示例，自研，未 TIA 编译/未实机）
+// 场景：两气缸 A/B + 一电机共用一个干涉区（如同一工位空间）。
+// 规则：先到先得、占用优先、退出优先（退出/缩回不申请资源）。
+// 输出 PermitMask 直接接各气缸 In.ExtendPermitMask：
+//   Bit0 = 对方气缸安全，Bit1 = 电机已停稳。
+// 电机停稳须实际反馈：MotorStopped = FeedbackValid AND NOT Running
+//   AND Stopped（变频再加 Online/ReadValid），禁止用命令回显冒充停稳。
+// 扩展：更多设备加 Owner 编号与请求位；多干涉区每区一个实例；
+//   申请须一次全申请（要进区就一次申请全部资源），防分步申请死锁。
+FUNCTION_BLOCK "FB_InterlockArbiter"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+VAR_INPUT
+    ReqA : Bool;          // A 申请进入干涉区（伸出前置 TRUE，缩回安全后 FALSE）
+    ReqB : Bool;          // B 申请进入干涉区
+    ReqMotor : Bool;      // 电机申请运转（启动前 TRUE，停稳后 FALSE）
+    SafeA : Bool;         // A 安全位（接 FB_Cylinder Status.SafeRetracted）
+    SafeB : Bool;         // B 安全位
+    MotorStopped : Bool;  // 电机实际停稳反馈，见上
+END_VAR
+VAR_OUTPUT
+    PermitMaskA : DWord;  // 接 A 缸 In.ExtendPermitMask
+    PermitMaskB : DWord;  // 接 B 缸 In.ExtendPermitMask
+    MotorPermit : Bool;   // 电机启动许可（两缸都安全才放行）
+    Owner : USInt;        // 0 无 / 1 A / 2 B / 3 电机，HMI 显示谁占着
+    ConfigValid : Bool;   // 接气缸 In.InterlockConfigValid
+END_VAR
+VAR
+    statOwner : USInt;
+END_VAR
+BEGIN
+REGION S01 释放资源（退出优先，释放不看申请顺序）
+    // 占用者撤申请且回到安全位/停稳，才释放；没回安全位不释放防抢占
+    IF (#statOwner = 1) AND (NOT #ReqA) AND #SafeA THEN #statOwner := 0; END_IF;
+    IF (#statOwner = 2) AND (NOT #ReqB) AND #SafeB THEN #statOwner := 0; END_IF;
+    IF (#statOwner = 3) AND (NOT #ReqMotor) AND #MotorStopped THEN #statOwner := 0; END_IF;
+END_REGION
+REGION S02 先到先得申请（区空闲且其余设备安全才授予）
+    IF #statOwner = 0 THEN
+        IF #ReqA AND #SafeB AND #MotorStopped THEN
+            #statOwner := 1;
+        ELSIF #ReqB AND #SafeA AND #MotorStopped THEN
+            #statOwner := 2;
+        ELSIF #ReqMotor AND #SafeA AND #SafeB THEN
+            #statOwner := 3;
+        END_IF;
+    END_IF;
+    // 同周期同时申请按 A>B>电机固定优先级，结果确定不抖动；
+    // 工艺上谁优先按节拍改这里，改完注释写明。
+END_REGION
+REGION S03 生成 PermitMask（占用优先：占用者全放行，其余被挡）
+    #PermitMaskA := 16#00000000;
+    #PermitMaskB := 16#00000000;
+    // A 的 Bit0：B 安全且 B 没占区；Bit1：电机停稳且电机没占区
+    IF #SafeB AND (#statOwner <> 2) THEN
+        #PermitMaskA := #PermitMaskA OR 16#00000001;
+    END_IF;
+    IF #MotorStopped AND (#statOwner <> 3) THEN
+        #PermitMaskA := #PermitMaskA OR 16#00000002;
+    END_IF;
+    // B 同理
+    IF #SafeA AND (#statOwner <> 1) THEN
+        #PermitMaskB := #PermitMaskB OR 16#00000001;
+    END_IF;
+    IF #MotorStopped AND (#statOwner <> 3) THEN
+        #PermitMaskB := #PermitMaskB OR 16#00000002;
+    END_IF;
+    // 占用者本人不被自己挡：A 占区时 A 全放行（动作中许可不丢失）
+    IF #statOwner = 1 THEN #PermitMaskA := 16#00000003; END_IF;
+    IF #statOwner = 2 THEN #PermitMaskB := 16#00000003; END_IF;
+    // 电机：两缸都安全且电机已拿到资源才许启动
+    #MotorPermit := (#statOwner = 3) AND #SafeA AND #SafeB;
+    #Owner := #statOwner;
+    #ConfigValid := TRUE; // 本块在运行即接线有效；不用仲裁时由 TecUnit 置位
 END_REGION
 END_FUNCTION_BLOCK
 
