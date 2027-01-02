@@ -1,0 +1,233 @@
+// ============================================================
+// SICAR 四功能块 - 公共 UDT 与常量（自研建议命名，非西门子官方接口）
+// 目标: CPU 1511-PN + TIA Portal V21，未 TIA 编译、未实机验证
+// 导入顺序: 本文件 -> 各 FB。枚举用 USInt + 常量（SCL 外部源兼容写法）
+// Mode: 0 OFF / 10 MANUAL / 20 AUTO / 30 SETUP / 40 SERVICE
+// Owner:0 NONE/ 10 HMI / 20 AUTO / 30 LOCAL / 40 SERVICE / 50 SYSTEM
+// State:0 INIT/10 DISABLED/20 NOT_READY/30 READY/40 STARTING/50 EXECUTING
+//       60 ACTIVE/70 STOPPING/90 FAULT/100 RESETTING
+// Result:0 NONE/10 ACCEPTED/20 COMPLETED/30 REJECTED/40 ABORTED/50 FAILED
+// ============================================================
+TYPE "UDT_CommonCmd"
+STRUCT
+    Enable : Bool;        // 使能（TecUnit 仲裁器写）
+    Mode : USInt;         // 模式，见上
+    Owner : USInt;        // 命令来源，见上
+    Permit : Bool;        // 区域许可
+    Stop : Bool := TRUE;  // 停止请求，默认 TRUE 安全
+    ResetReqId : UDInt;   // 复位请求号，变化=新请求，0 保留
+    ReqId : UDInt;        // 动作请求号，变化=新命令，0 保留
+    ControlEpoch : UDInt; // 模式/Owner 切换递增，旧命令作废
+END_STRUCT;
+END_TYPE
+
+TYPE "UDT_CommonStatus"
+STRUCT
+    ActualMode : USInt;
+    ActualOwner : USInt;
+    State : USInt;
+    Ready : Bool;
+    Busy : Bool;
+    Done : Bool;          // 保持型，下一命令清除
+    Fault : Bool;
+    Warning : Bool;
+    Inhibited : Bool;
+    AckReqId : UDInt;     // 已接受的 ReqId
+    DoneReqId : UDInt;    // 已完成的 ReqId
+    AckResetReqId : UDInt;
+    AckControlEpoch : UDInt;
+    Result : USInt;
+END_STRUCT;
+END_TYPE
+
+TYPE "UDT_CommonDiag"
+STRUCT
+    Valid : Bool;
+    ErrorCode : UInt;     // 首出故障码锁存，Reset 且原因消失才清
+    WarningCode : UInt;
+    FaultBits : DWord;    // Bit0-3 公共，Bit8 起专属
+    WarningBits : DWord;
+    InhibitBits : DWord;  // 禁止原因位
+    LastErrorCode : UInt;
+    ErrorCount : UDInt;
+    RejectCode : UInt;    // 命令拒绝原因
+    RejectCount : UDInt;
+END_STRUCT;
+END_TYPE
+
+TYPE "UDT_CommonConfig"
+STRUCT
+    Configured : Bool;    // FALSE 禁止动作（默认不投运）
+    DeviceId : UInt;
+    AreaId : UInt;
+    UnitId : UInt;
+    Installed : Bool;
+    InterfaceVersion : Word := 16#0100;
+    ConfigRevision : UInt;
+END_STRUCT;
+END_TYPE
+
+TYPE "UDT_DeviceIn"
+STRUCT
+    IoValid : Bool;       // IO 快照有效
+    SafetyPermit : Bool;  // 安全系统许可信号（非安全功能替代，急停在 F 程序/硬件）
+    InterlockOk : Bool;   // 工艺联锁
+    ExternalFault : Bool;
+END_STRUCT;
+END_TYPE
+
+// ---------- 气缸 ----------
+TYPE "UDT_CylinderCmd"
+STRUCT
+    Common : "UDT_CommonCmd";
+    Action : USInt;       // 0 NONE / 10 EXTEND / 20 RETRACT / 30 STOP
+END_STRUCT;
+END_TYPE
+TYPE "UDT_CylinderStatus"
+STRUCT
+    Common : "UDT_CommonStatus";
+    Extended : Bool; Retracted : Bool;
+    Extending : Bool; Retracting : Bool;
+    Position : USInt;     // 0 未知/10 缩回/20 中间/30 伸出/90 矛盾
+    TargetPosition : USInt;
+    CycleCount : UDInt;
+END_STRUCT;
+END_TYPE
+TYPE "UDT_CylinderDiag"
+STRUCT
+    Common : "UDT_CommonDiag";
+    ExtendTimeout : Bool; RetractTimeout : Bool;
+    SensorConflict : Bool; PositionLost : Bool;
+    AirPressureLow : Bool; ConfigInvalid : Bool;
+END_STRUCT;
+END_TYPE
+TYPE "UDT_CylinderConfig"
+STRUCT
+    Common : "UDT_CommonConfig";
+    ValveType : USInt;    // 0 未配置/10 单电控弹簧复位/20 双电控/30 三位中封
+    ExtendTimeout : Time := T#5s;
+    RetractTimeout : Time := T#5s;
+    SensorFilterTime : Time := T#50ms;
+    SwitchDelay : Time := T#100ms;
+    MonitorPosition : Bool := TRUE;
+    MonitorAirPressure : Bool;
+    StopPolicy : USInt;   // 0 未配置禁止投运/10 全断电/20 保持输出
+END_STRUCT;
+END_TYPE
+TYPE "UDT_CylinderIn"
+STRUCT
+    Common : "UDT_DeviceIn";
+    SensorExtended : Bool; SensorRetracted : Bool; AirPressureOk : Bool;
+END_STRUCT;
+END_TYPE
+TYPE "UDT_CylinderOut"
+STRUCT
+    ValveExtend : Bool; ValveRetract : Bool; // 双输出不得同 TRUE
+END_STRUCT;
+END_TYPE
+
+// ---------- 电机（普通接触器，第一版不含变频） ----------
+TYPE "UDT_MotorCmd"
+STRUCT
+    Common : "UDT_CommonCmd";
+    Action : USInt;       // 0 NONE/10 FORWARD/20 REVERSE/30 STOP
+END_STRUCT;
+END_TYPE
+TYPE "UDT_MotorStatus"
+STRUCT
+    Common : "UDT_CommonStatus";
+    Running : Bool;       // 必须来自反馈，禁止命令回显
+    Forward : Bool; Reverse : Bool; Stopped : Bool;
+    Direction : Int;      // 1 正/-1 反/0 停/未知
+    StartCount : UDInt; RunTimeSec : UDInt;
+END_STRUCT;
+END_TYPE
+TYPE "UDT_MotorDiag"
+STRUCT
+    Common : "UDT_CommonDiag";
+    StartTimeout : Bool; StopTimeout : Bool; Overload : Bool;
+    FeedbackConflict : Bool; UnexpectedRun : Bool; FeedbackLost : Bool;
+    ConfigInvalid : Bool;
+END_STRUCT;
+END_TYPE
+TYPE "UDT_MotorConfig"
+STRUCT
+    Common : "UDT_CommonConfig";
+    MotorType : USInt;    // 10 单向/20 双向
+    StartTimeout : Time := T#3s;
+    StopTimeout : Time := T#3s;
+    ReverseDelay : Time := T#1s;   // 换向死区，先停确认再延时
+    FeedbackFilterTime : Time := T#50ms;
+    MinStopTime : Time := T#500ms;
+    MonitorOverload : Bool := TRUE;
+END_STRUCT;
+END_TYPE
+TYPE "UDT_MotorIn"
+STRUCT
+    Common : "UDT_DeviceIn";
+    FeedbackForward : Bool; FeedbackReverse : Bool;
+    OverloadTrip : Bool;  // 热继，常闭触点调用前取反
+END_STRUCT;
+END_TYPE
+TYPE "UDT_MotorOut"
+STRUCT
+    ContactorForward : Bool; ContactorReverse : Bool; // 软件互锁+硬件互锁
+END_STRUCT;
+END_TYPE
+
+// ---------- 变频桥接（走 Modbus TCP 轮询，禁止直操 MB_CLIENT） ----------
+TYPE "UDT_VfdMbRequest"
+STRUCT
+    Valid : Bool; StationId : UInt;
+    ReqId : UDInt; ControlEpoch : UDInt; WriteSeq : UDInt;
+    Priority : USInt;     // STOP30 > 复位20 > 启动/调速10
+    Action : USInt;       // 10正转/20反转/30停止，映射层译寄存器
+    FunctionCode : USInt; Address : UDInt; Quantity : UInt;
+    Payload : Array[1..32] of Word;
+    Idempotent : Bool;
+END_STRUCT;
+END_TYPE
+TYPE "UDT_VfdMbFeedback"
+STRUCT
+    Accepted : Bool; Rejected : Bool; RejectReason : UInt;
+    AckSeq : UDInt; WriteSuccess : Bool; ExecutionUnknown : Bool;
+    Online : Bool; ReadValid : Bool; ReadAge : Time;
+    ReadAfterWriteSeq : UDInt; // 写后新反馈因果标记
+    StatusWord : Word; FaultCode : Word; MbStatus : Word;
+    SpeedActualHz : Real; Running : Bool; Direction : Int;
+END_STRUCT;
+END_TYPE
+
+// ---------- 报警 ----------
+TYPE "UDT_AlarmSource"
+STRUCT
+    Id : UInt;            // 报警号，发布后不复用
+    Severity : USInt;     // 10 INFO/20 WARNING/30 FAULT/40 CRITICAL
+    Active : Bool;        // 触发条件（调用方去抖后）
+    RequireAck : Bool;
+END_STRUCT;
+END_TYPE
+TYPE "UDT_AlarmRecord"
+STRUCT
+    Id : UInt; Severity : USInt;
+    Active : Bool; Acked : Bool;
+    OccurrenceCount : UDInt;
+END_STRUCT;
+END_TYPE
+
+// ---------- 触摸屏 ----------
+TYPE "UDT_HmiRequest"
+STRUCT
+    ProtocolVersion : Word; PanelId : UInt; SessionId : UDInt;
+    RequestId : UDInt;    // 先写内容，最后提交 RequestId
+    AreaId : UInt; UnitId : UInt; DeviceId : UInt;
+    RequestType : USInt;  // 10 手动/20 模式/30 停止/40 复位/50 单确认/60 全确认
+    Action : USInt; RequestedMode : USInt; TargetAlarmId : UInt;
+END_STRUCT;
+END_TYPE
+TYPE "UDT_HmiResponse"
+STRUCT
+    SessionId : UDInt; AckRequestId : UDInt;
+    Result : USInt; RejectCode : UInt;
+END_STRUCT;
+END_TYPE
